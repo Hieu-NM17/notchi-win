@@ -1,0 +1,200 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  linux-checks:
+    name: Linux QA, Plugins & MinGW Cross-Build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 (win32 thread model) & binutils
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-x86-64-win32 \
+            binutils-mingw-w64-x86-64
+
+      - name: Install Rust stable with x86_64-pc-windows-gnu target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-gnu
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Gate 0 — cargo fmt check
+        run: cargo fmt --all -- --check
+
+      - name: Gate 1 — Clippy (Linux host)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Gate 1 — Clippy (x86_64-pc-windows-gnu)
+        run: cargo clippy --workspace --target x86_64-pc-windows-gnu --locked -- -D warnings
+
+      - name: Gate 2 — Workspace unit & integration tests
+        run: cargo test --workspace --locked
+
+      - name: OpenCode V1 & V2 plugin syntax & ESM contract checks (Node 22)
+        run: |
+          node --check crates/notchi-agents/plugins/notchi-win.v1.js
+          node --check crates/notchi-agents/plugins/notchi-win.v2.js
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import path from "node:path";
+            import { pathToFileURL } from "node:url";
+
+            const v1 = await import(pathToFileURL(path.resolve("crates/notchi-agents/plugins/notchi-win.v1.js")).href);
+            assert.deepEqual(Object.keys(v1), ["NotchiWinPlugin"], "V1 must export only NotchiWinPlugin (no default)");
+            assert.equal(typeof v1.NotchiWinPlugin, "function", "V1 NotchiWinPlugin must be a function");
+            const v1Hooks = await v1.NotchiWinPlugin({});
+            assert.equal(typeof v1Hooks.event, "function");
+            assert.equal(typeof v1Hooks["tool.execute.before"], "function");
+            assert.equal(typeof v1Hooks["tool.execute.after"], "function");
+
+            const v2 = await import(pathToFileURL(path.resolve("crates/notchi-agents/plugins/notchi-win.v2.js")).href);
+            assert.deepEqual(Object.keys(v2), ["default"], "V2 must export only default (no named factory exports)");
+            assert.equal(typeof v2.default?.id, "string");
+            assert.equal(typeof v2.default?.setup, "function");
+            console.log("OpenCode V1 & V2 ESM contract checks passed.");
+          '
+
+      - name: Gate 3 — Banned crate audit (Cargo tree)
+        run: |
+          TREE="$(cargo tree -e normal,build --target x86_64-pc-windows-gnu --locked --prefix none)"
+          for banned in openssl-sys aws-lc-sys aws-lc-rs webview2-com tokio rand rusqlite; do
+            if grep -Eq "^${banned} v" <<<"$TREE"; then
+              echo "FAIL: banned crate detected in dependency graph: ${banned}" >&2
+              exit 1
+            fi
+          done
+          echo "PASS: zero banned crates present."
+
+      - name: Validate scripts/check_pe.sh syntax
+        run: |
+          bash -n scripts/check_pe.sh
+          chmod +x scripts/check_pe.sh
+
+      - name: Release cross-build (x86_64-pc-windows-gnu)
+        run: cargo build --workspace --release --target x86_64-pc-windows-gnu --locked
+
+      - name: Gate 4 — PE32+ & System32 DLL audit
+        run: |
+          ./scripts/check_pe.sh \
+            target/x86_64-pc-windows-gnu/release/notchi-win.exe \
+            target/x86_64-pc-windows-gnu/release/notchi-hook.exe
+
+      - name: Stage Windows GNU release bundle & SHA256SUMS
+        run: |
+          mkdir -p dist/windows-gnu-x64
+          cp target/x86_64-pc-windows-gnu/release/notchi-win.exe dist/windows-gnu-x64/
+          cp target/x86_64-pc-windows-gnu/release/notchi-hook.exe dist/windows-gnu-x64/
+          cp LICENSE THIRD_PARTY_NOTICES.md scripts/install-windows.ps1 dist/windows-gnu-x64/
+          (cd dist/windows-gnu-x64 && sha256sum notchi-win.exe notchi-hook.exe > SHA256SUMS.txt)
+          cat dist/windows-gnu-x64/SHA256SUMS.txt
+
+      - name: Upload x86_64-pc-windows-gnu artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: notchi-win-x86_64-pc-windows-gnu
+          path: dist/windows-gnu-x64/
+
+  windows-msvc-builds:
+    name: Windows MSVC (${{ matrix.target }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            artifact_suffix: msvc-x64
+            run_tests: true
+          - target: aarch64-pc-windows-msvc
+            artifact_suffix: msvc-arm64
+            run_tests: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Check PowerShell installer syntax
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path 'scripts/install-windows.ps1').Path,
+            [ref]$tokens,
+            [ref]$errors
+          ) | Out-Null
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+          Write-Host "scripts/install-windows.ps1 syntax check passed."
+
+      - name: Clippy (${{ matrix.target }})
+        run: cargo clippy --workspace --target ${{ matrix.target }} --locked -- -D warnings
+
+      - name: Native Windows tests (${{ matrix.target }})
+        if: matrix.run_tests
+        run: cargo test --workspace --target ${{ matrix.target }} --locked
+
+      - name: Release build (${{ matrix.target }})
+        run: cargo build --workspace --release --target ${{ matrix.target }} --locked
+
+      - name: Stage Windows MSVC release bundle & SHA256SUMS
+        shell: pwsh
+        run: |
+          $target = "${{ matrix.target }}"
+          $suffix = "${{ matrix.artifact_suffix }}"
+          $outDir = "dist/windows-$suffix"
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          $winExe = "target/$target/release/notchi-win.exe"
+          $hookExe = "target/$target/release/notchi-hook.exe"
+          $winSize = (Get-Item $winExe).Length
+          $hookSize = (Get-Item $hookExe).Length
+          if ($winSize -ge 12MB) { throw "notchi-win.exe size $winSize exceeds 12 MiB" }
+          if ($hookSize -ge 1MB) { throw "notchi-hook.exe size $hookSize exceeds 1 MiB" }
+          Copy-Item $winExe, $hookExe, 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'scripts/install-windows.ps1' -Destination $outDir
+          $winHash = (Get-FileHash -Algorithm SHA256 "$outDir/notchi-win.exe").Hash.ToLowerInvariant()
+          $hookHash = (Get-FileHash -Algorithm SHA256 "$outDir/notchi-hook.exe").Hash.ToLowerInvariant()
+          @("$winHash  notchi-win.exe", "$hookHash  notchi-hook.exe") | Set-Content -Encoding UTF8 "$outDir/SHA256SUMS.txt"
+          Get-Content "$outDir/SHA256SUMS.txt"
+
+      - name: Upload ${{ matrix.target }} artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: notchi-win-${{ matrix.target }}
+          path: dist/windows-${{ matrix.artifact_suffix }}/

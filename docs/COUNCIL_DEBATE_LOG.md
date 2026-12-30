@@ -72,4 +72,51 @@ Every architect updated only their own `docs/rfc/0X-*.md` with inline fixes and 
 
 ## Wave 5: Final Release Ratification
 
-*(Placeholder — to be completed after Wave 2 M0 toolchain spike, Wave 3–4 crate implementation, and Gate 0–7 verification.)*
+### Initial Wave 5 Audit Ballots (`#68`–`#72`)
+
+| Member | Ballot | Summary / Findings |
+|---|:---:|---|
+| `arch-media` (`#68`) | `BLOCK RELEASE` | `notchi-lyrics` & E2E Scenario 4 passed; caught 2 real Windows runtime bugs in `smtc.rs`: (1) `merge_cached_artwork` dropped `merged.kind` recomputation (16:9 YouTube MVs reverted to `Audio` after 100 ms), (2) 8 unbounded WinRT `op.join()` calls + unbounded `shutdown()` join. |
+| `arch-agents` (`#69`) | `APPROVE RELEASE` | Verified `ADR-002`, `ADR-003`, `ADR-004` (`notchi-hook`, `ipc.rs`, `server.rs`, `acl.rs`, `installer.rs`, `transcript.rs`, V1/V2 JS plugins, `winsqlite3.dll` loader). |
+| `arch-sec-qa` (`#70`) | `APPROVE RELEASE` | Independent 7-Gate QA suite clean (Gates 0–4, 7 pass, 0 banned crates, 0 critical dupes, `#![forbid(unsafe_code)]` on all 5 pure crates, 0 `catch_unwind`). |
+| `arch-ui` (`#71`) | `APPROVE RELEASE` | Verified `ADR-006`/`ADR-007`, clean-room 4-bpp sprites (no `SpriteBlit` rotation), analytic `Spring`, closed-notch/4-tab layout, and `#65` `AlertPreempt` clear fix. |
+| `arch-win32` (`#72`) | `BLOCK RELEASE` | Caught 5 Win32 runtime bugs: (1) `fullscreen.rs` missing shell-class/`IsZoomed`/framed-window exclusions, (2) `park_if_idle()` dropping GPU without 2-phase Software DIB upload, (3) `render_software()` skipping `TextRun`/`LinearGradient`/`CircleArc`/`ImageBlit`/`Clip*`, (4) `NotchiWin.Visual` combining `WS_EX_LAYERED \| WS_EX_NOREDIRECTIONBITMAP` without `ULW`, (5) `work_rect_px` ignoring top-docked taskbars + `tray.rs` missing `WM_NULL` (KB135788). |
+
+### Targeted Wave 5 Fix Pass (`dev-wave5-fix`, `#74`)
+
+All 7 blocking defects plus requested polish (`#70`/`#72`) were fixed strictly inside `crates/notchi-win/src/platform/`:
+- **`smtc.rs`:** `merge_cached_artwork()` recomputes `merged.kind`; all 8 WinRT `op.join()` replaced with `wait_async_timeout!` (`2 s` cap, `Cancel()` on timeout/stop); `sleep_interruptible()`; bounded `shutdown()` (`2500 ms` poll then warn+detach).
+- **`fullscreen.rs`:** Excluded `Progman`, `WorkerW`, `#32769`, `Shell_TrayWnd`, `Shell_SecondaryTrayWnd`, `!IsZoomed(hwnd)`, and framed `WS_CAPTION && WS_THICKFRAME` windows.
+- **`render.rs` + `mod.rs`:** 2-phase GPU park (`should_park_gpu`, `prepare_park_software_frame`, `finish_park_gpu`); full `render_software()` covering all 8 primitives + balanced clip stack + `sw_draw_text_gdi` grayscale Vietnamese/ASCII alpha composite; `FitMode::Cover` center-crop; `# Safety` doc comments on all 5 private `unsafe fn`s; `MsgWaitForMultipleObjectsEx` honoring `FrameDemand`.
+- **`window.rs` + `tray.rs`:** Dropped `WS_EX_NOREDIRECTIONBITMAP` from `NotchiWin.Visual` + cleared `alpha=0` DIB push; `rcWork.top` anchor for top-docked taskbars; `PostMessageW(helper_hwnd, WM_NULL, 0, 0)` after `TrackPopupMenu`; restore `WS_EX_NOACTIVATE` on `WA_INACTIVE`; hover-only `TIMER_LEAVE_CHECK`.
+
+### Re-Verification & Final Unanimous Tally (`#76`–`#77`)
+
+| Member | Final Ballot | Reference |
+|---|:---:|---|
+| `arch-agents` | **`APPROVE RELEASE`** | `#69` |
+| `arch-sec-qa` | **`APPROVE RELEASE`** | `#70` |
+| `arch-ui` | **`APPROVE RELEASE`** | `#71` |
+| `arch-media` | **`APPROVE RELEASE`** | `#76` (re-verified `smtc.rs`) |
+| `arch-win32` | **`APPROVE RELEASE`** | `#77` (re-verified `fullscreen`/`window`/`tray`/`render`/`mod`) |
+| **Final Tally** | **5 / 5 UNANIMOUS `APPROVE RELEASE`** | **v0.1.0 Ratified** |
+
+### Final 7-Gate QA Metrics & Release Artifacts
+
+- **Gate 0 (`fmt`), Gate 1 (dual-target Clippy `-D warnings`), Gate 2 (`cargo test --workspace --locked`), Gate 3 (banned crates + critical dupes + `node --check`), Gate 4 (`./scripts/check_pe.sh`), Gate 5 (live E2E), Gate 7 (`unsafe` audit):** **ALL PASS**
+- **Test Results:** **`206 passed, 0 failed`** (`notchi-protocol`: 42, `notchi-agents`: 42 [1+17+10+14], `notchi-lyrics`: 50, `notchi-ui`: 39, `notchi-hook`: 23, `notchi-win`: 8 unit + 2 live E2E).
+- **Live E2E (`e2e_simulation.rs`):** `notchi-hook` `cold=3.22 ms`, `warm_avg=3.24 ms`, `warm_max=3.63 ms`, fail-open `2.52–2.74 ms`; OpenCode V1+V2 Node `v22.23.5` ESM `import()` verified; Vietnamese YouTube MV (`"Sơn Tùng M-TP - Chúng Ta Của Hiện Tại"`) + SponsorBlock `?category=music_offtopic` `+12.4s` + `CoexistFull` + `SeekLyricLine` `112.4s` + `chrome.exe` buffering freeze all PASS.
+- **Release PE32+ Binaries (`x86_64-pc-windows-gnu`, `0x0160`, System32-only DLLs):**
+  - `notchi-win.exe`: **`4,110,848 B` (`3.92 MiB`, limit `< 12 MiB`)**, `Subsystem 2 (WINDOWS_GUI)`, 25 descriptors / 21 unique System32 DLLs, SHA-256 `8a3e77306b88f06d9f350d182e812522dc0fbe5035b641c2c35b7d005f624431`
+  - `notchi-hook.exe`: **`497,055 B` (`485.4 KiB`, limit `< 1 MiB`)**, `Subsystem 3 (WINDOWS_CUI)`, 5 descriptors / 5 unique System32 DLLs, SHA-256 `e2cad2a62ca35ccb7c7b19af5d46d78f9b985831a0a219dfbd37f387f3f3a3e9`
+  - Combined: **`4,607,903 B` (`4.39 MiB`, limit `< 12.5 MiB`)**
+
+### Consolidated Non-Blocking Post-v1 Backlog (`#68`–`#72`, `#77`)
+
+1. **Windows 10/11 hardware smoke test & Gate 6 (Wine):** Mandatory manual verification of DComp, Acrylic, SMTC, mixed-DPI `100–200%`, and top-taskbar anchoring before tagging a public release.
+2. **Wire `dpapi.rs` & `PersistSettings`:** Connect `platform/dpapi.rs` (`#[allow(dead_code)]`) and `mod.rs:478-480` (`config.json` persistence) when enabling live Windows remote LLM API keys / saved preferences.
+3. **Supply-chain hardening:** Add root `deny.toml` + `cargo-deny`/`cargo-audit` CI job alongside `.github/workflows/ci.yml` `cargo tree` banned-crate gate.
+4. **SMTC & Focus polish (`#68`):** Migrate `100/450 ms` polling to WinRT event subscriptions (`50/100 ms` coalesce); handle `StartTime()`/`LastUpdatedTime()`/`AlbumArtist()`/`PlaybackStatus::Changing`; add `WS_EX_TOPMOST` PiP deprioritization + click-only `UIA_TabItemControlTypeId` (`<= 400 ms` + `UIA_CacheRequest`).
+5. **IPC/SQLite/Plugin polish (`#69`):** Apply owner+SYSTEM DACL directly on `%LOCALAPPDATA%\NotchiWin\` dir creation (`server.rs:117-125`); distinguish `SQLITE_DONE` from `SQLITE_ERROR`/`SQLITE_BUSY` and paginate beyond `LIMIT 2000` (`sqlite_loader.rs:448`); await/dispose V2 `Promise<Registration>` on plugin unload (`notchi-win.v2.js`).
+6. **UI/Rendering polish (`#71`, `#77`):** Optionally switch GPU karaoke highlight from rounded UTF-16 `SetDrawingEffect` length to pixel-clipped `measure_word_ranges` if Win11 diacritic edge shimmer appears; optionally trim `notchi-ui` crate deps to `notchi-protocol` only.
+
