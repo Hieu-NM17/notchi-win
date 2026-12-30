@@ -1,0 +1,15 @@
+[package]
+name = "notchi-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+notchi-protocol.workspace = true
+notchi-agents.workspace = true
+notchi-lyrics.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

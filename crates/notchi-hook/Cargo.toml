@@ -1,0 +1,20 @@
+[package]
+name = "notchi-hook"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "notchi-hook"
+path = "src/main.rs"
+
+[dependencies]
+# Intentionally pure-std: zero D2D, COM, image, TLS, or windows crates.
+
+[build-dependencies]
+embed-resource.workspace = true
+
+[lints]
+workspace = true

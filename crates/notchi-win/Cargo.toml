@@ -1,0 +1,36 @@
+[package]
+name = "notchi-win"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "notchi-win"
+path = "src/main.rs"
+
+[dependencies]
+notchi-protocol.workspace = true
+notchi-agents.workspace = true
+notchi-lyrics.workspace = true
+notchi-ui.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+image.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+windows-core.workspace = true
+
+[build-dependencies]
+embed-resource.workspace = true
+
+[lints]
+workspace = true

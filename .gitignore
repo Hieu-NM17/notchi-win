@@ -1,0 +1,9 @@
+/target
+Cargo.lock.bak
+*.log
+*.dpapi
+secrets.*
+ipc.json
+*.tmp
+.DS_Store
+Thumbs.db
