@@ -173,7 +173,7 @@ jobs:
               [ref]$errors
             ) | Out-Null
             if ($errors -and $errors.Count -gt 0) {
-              $errors | ForEach-Object { Write-Error "$script: $($_.ToString())" }
+              $errors | ForEach-Object { Write-Error "${script}: $($_.ToString())" }
               exit 1
             }
             Write-Host "$script syntax check passed."
