@@ -1,8 +1,8 @@
 //! Shared daemon runtime loop (`--headless` and GUI background coordinator),
 //! loopback-rewriting HTTP transport for tests, and CLI installer/doctor helpers.
 
-use std::collections::HashSet;
-use std::io::{self, Write};
+use std::collections::{HashSet, VecDeque};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -19,13 +19,16 @@ use notchi_agents::{
 };
 use notchi_lyrics::{
     DiskCacheStore, HttpBytesResponse, HttpError, HttpRequestOptions, HttpResponse, HttpTransport,
-    LookupRequest, LyricsConfig, LyricsService, MediaBackend, PlaybackTimeline, SystemClock,
-    Timeline, UreqTransport, UreqTransportConfig, VideoIdHint, VideoIdResolver,
+    LookupRequest, LookupResult, LyricsConfig, LyricsService, MediaBackend, PlaybackTimeline,
+    SystemClock, Timeline, UreqTransport, UreqTransportConfig, VideoIdHint, VideoIdResolver,
 };
 use notchi_protocol::{
-    FrameDemand, HookEnvelope, MediaCommand, OpenCodeApiVersion, ProviderSessionKey,
+    FrameDemand, HookEnvelope, HookHealth, MediaCommand, OpenCodeApiVersion, ProviderSessionKey,
+    UsageRecord,
 };
-use notchi_ui::{AppState, HostEffect, OpenCodeModeOverride, SettingToggle, UiAction};
+use notchi_ui::{
+    AppState, HostEffect, IntegrationStatus, OpenCodeModeOverride, SettingToggle, UiAction,
+};
 use serde::Serialize;
 
 use crate::config::{
@@ -175,6 +178,11 @@ impl VideoIdResolver for HostVideoIdResolver {
     }
 }
 
+/// Maximum retained age for usage records (`30 days`, S7).
+pub const USAGE_MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+/// Maximum retained usage records (`10_000`, S7).
+pub const USAGE_MAX_RECORDS: usize = 10_000;
+
 /// Stateful core runtime coordinating `AppState`, `LyricsService`, `PlaybackTimeline`,
 /// `TranscriptTailer`, and optional `SystemSqliteDb` usage polling.
 pub struct DaemonRuntime {
@@ -189,8 +197,14 @@ pub struct DaemonRuntime {
     pub sqlite_db: Option<SystemSqliteDb>,
     pub started_ms: u64,
     pub emotion_consent_confirmed: bool,
+    /// When `true` (GUI mode), `HostEffect::RetryLyrics` is returned unhandled for `LyricsWorker`.
+    pub defer_lyrics_retry: bool,
+    /// When `true` (GUI mode), SQLite polling is offloaded to a background worker thread.
+    pub defer_db_poll: bool,
     origin: Instant,
     seen_usage_ids: HashSet<String>,
+    seen_usage_order: VecDeque<String>,
+    last_usage_prune_ms: u64,
     last_db_poll_mono_s: f64,
     last_db_seen_ms: u64,
     pending_transcript_paths: Vec<PathBuf>,
@@ -256,7 +270,9 @@ impl DaemonRuntime {
         app_state
             .springs
             .set_reduced_motion(app_state.settings.reduced_motion);
-        app_state.set_now_epoch_ms(current_epoch_ms());
+        let now_ms = current_epoch_ms();
+        app_state.set_now_epoch_ms(now_ms);
+        app_state.clock_label = format_clock_hhmm(now_ms);
 
         let (db_path_opt, _) = resolve_opencode_storage_paths();
         let sqlite_db = db_path_opt.map(SystemSqliteDb::open);
@@ -274,10 +290,14 @@ impl DaemonRuntime {
             media_backend: RecordingMediaBackend::new(downstream_media),
             transcript_tailer: TranscriptTailer::new(),
             sqlite_db,
-            started_ms: current_epoch_ms(),
+            started_ms: now_ms,
             emotion_consent_confirmed,
+            defer_lyrics_retry: false,
+            defer_db_poll: false,
             origin: Instant::now(),
             seen_usage_ids: HashSet::new(),
+            seen_usage_order: VecDeque::new(),
+            last_usage_prune_ms: now_ms,
             last_db_poll_mono_s: -100.0,
             last_db_seen_ms: 0,
             pending_transcript_paths: Vec::new(),
@@ -305,6 +325,9 @@ impl DaemonRuntime {
         let now_ms = current_epoch_ms();
         self.app_state.set_now_epoch_ms(now_ms);
         self.app_state.clock_label = format_clock_hhmm(now_ms);
+        if now_ms.saturating_sub(self.last_usage_prune_ms) >= 60_000 {
+            self.prune_usage_records(now_ms);
+        }
 
         // Update active lyric evaluation if media is loaded.
         if self.app_state.media.is_some() {
@@ -314,7 +337,9 @@ impl DaemonRuntime {
 
         self.app_state.tick(now_mono);
         self.poll_transcripts();
-        self.maybe_poll_opencode_db(now_mono);
+        if !self.defer_db_poll {
+            self.maybe_poll_opencode_db(now_mono);
+        }
 
         // Return coarse frame demand hint.
         if self.app_state.expanded
@@ -333,6 +358,82 @@ impl DaemonRuntime {
         }
     }
 
+    /// Inserts a usage record while enforcing bounded 30-day / `10_000`-record retention and dedup (S7).
+    pub fn push_usage_record(&mut self, rec: UsageRecord, now_ms: u64) {
+        if rec.ts_ms > 0 && now_ms.saturating_sub(rec.ts_ms) > USAGE_MAX_AGE_MS {
+            return;
+        }
+        let dedup_key = rec
+            .message_id
+            .as_ref()
+            .map(|id| format!("{}:{}", rec.provider.as_str(), id));
+        if let Some(k) = dedup_key {
+            if !self.seen_usage_ids.insert(k.clone()) {
+                return;
+            }
+            self.seen_usage_order.push_back(k);
+        }
+        self.app_state.usage_records.push(rec);
+        if self.app_state.usage_records.len() > USAGE_MAX_RECORDS
+            || self.seen_usage_ids.len() > USAGE_MAX_RECORDS.saturating_mul(2)
+        {
+            self.prune_usage_records(now_ms);
+        }
+    }
+
+    /// Prunes usage records older than 30 days and caps retained records at `10_000` (S7).
+    pub fn prune_usage_records(&mut self, now_ms: u64) {
+        self.last_usage_prune_ms = now_ms;
+        let cutoff = now_ms.saturating_sub(USAGE_MAX_AGE_MS);
+        let before = self.app_state.usage_records.len();
+        self.app_state
+            .usage_records
+            .retain(|r| r.ts_ms == 0 || r.ts_ms >= cutoff);
+        if self.app_state.usage_records.len() > USAGE_MAX_RECORDS {
+            let excess = self.app_state.usage_records.len() - USAGE_MAX_RECORDS;
+            self.app_state.usage_records.drain(0..excess);
+        }
+        if self.app_state.usage_records.len() != before
+            || self.seen_usage_ids.len() > USAGE_MAX_RECORDS
+        {
+            self.seen_usage_ids.clear();
+            self.seen_usage_order.clear();
+            for rec in &self.app_state.usage_records {
+                if let Some(ref id) = rec.message_id {
+                    let key = format!("{}:{}", rec.provider.as_str(), id);
+                    if self.seen_usage_ids.insert(key.clone()) {
+                        self.seen_usage_order.push_back(key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Applies an asynchronous lyrics lookup result onto `app_state` and `timeline` (S3).
+    #[allow(dead_code)]
+    pub fn apply_lyrics_result(&mut self, track_key: &str, res: LookupResult) {
+        let current_matches = self
+            .app_state
+            .media
+            .as_ref()
+            .is_some_and(|m| m.track_key == track_key);
+        if !current_matches {
+            return;
+        }
+        let now_mono = self.now_mono_s();
+        self.app_state.lyrics_lines = res.lines.clone();
+        self.timeline.set_lyrics(res.lines, res.metadata);
+        self.app_state.active_lyric = self.timeline.evaluate(now_mono);
+        self.app_state.lyrics_loading = false;
+    }
+
+    /// Returns a cloned [`LyricsConfig`] reflecting current user settings (for background worker).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn current_lyrics_config(&self) -> LyricsConfig {
+        self.lyrics_service.config().clone()
+    }
+
     /// Ingests one validated IPC `HookEnvelope`.
     pub fn handle_envelope(&mut self, env: HookEnvelope) {
         let now_mono = self.now_mono_s();
@@ -341,16 +442,7 @@ impl DaemonRuntime {
 
         self.app_state.ingest_envelope(&env, now_mono);
         if let Some(rec) = usage_record_from_envelope(&env, now_ms) {
-            let dedup_key = rec
-                .message_id
-                .as_ref()
-                .map(|id| format!("{}:{}", rec.provider.as_str(), id));
-            let is_new = dedup_key
-                .map(|k| self.seen_usage_ids.insert(k))
-                .unwrap_or(true);
-            if is_new {
-                self.app_state.usage_records.push(rec);
-            }
+            self.push_usage_record(rec, now_ms);
         }
         // Keep springs updated immediately for synchronous debug snapshot reads.
         self.app_state.tick(now_mono);
@@ -438,6 +530,10 @@ impl DaemonRuntime {
         for effect in effects {
             match effect {
                 HostEffect::MediaCommand(cmd) => self.handle_media_command(cmd, now_mono),
+                HostEffect::RetryLyrics if self.defer_lyrics_retry => {
+                    self.app_state.lyrics_loading = true;
+                    unhandled.push(HostEffect::RetryLyrics);
+                }
                 HostEffect::RetryLyrics => {
                     if let Some(snap) = self.app_state.media.clone() {
                         let req = LookupRequest {
@@ -590,13 +686,7 @@ impl DaemonRuntime {
                 if rec.ts_ms > self.last_db_seen_ms {
                     self.last_db_seen_ms = rec.ts_ms;
                 }
-                let key = rec
-                    .message_id
-                    .as_ref()
-                    .map(|id| format!("{}:{}", rec.provider.as_str(), id));
-                if key.map(|k| self.seen_usage_ids.insert(k)).unwrap_or(true) {
-                    self.app_state.usage_records.push(rec);
-                }
+                self.push_usage_record(rec, current_epoch_ms());
             }
         }
     }
@@ -646,6 +736,7 @@ pub fn run_headless(opts: HeadlessOptions) -> Result<(), String> {
             antigravity_enabled: opts.antigravity_enabled,
             opencode_enabled: opts.opencode_enabled,
             allow_debug_routes: true,
+            on_event: None,
         },
         tx,
     )
@@ -712,20 +803,40 @@ pub fn run_headless(opts: HeadlessOptions) -> Result<(), String> {
     Ok(())
 }
 
-/// Formats UTC/local `HH:MM` clock label from Unix epoch milliseconds without external crates.
+/// Formats local `HH:MM` clock label using Win32 `GetLocalTime` on Windows (UTC fallback elsewhere, S7).
 #[must_use]
 pub fn format_clock_hhmm(epoch_ms: u64) -> String {
-    let total_mins = (epoch_ms / 60_000) % (24 * 60);
-    let h = total_mins / 60;
-    let m = total_mins % 60;
-    format!("{h:02}:{m:02}")
+    #[cfg(windows)]
+    {
+        let _ = epoch_ms;
+        // SAFETY: `GetLocalTime` writes into a valid stack `SYSTEMTIME`.
+        let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        format!("{:02}:{:02}", st.wHour, st.wMinute)
+    }
+    #[cfg(not(windows))]
+    {
+        let total_mins = (epoch_ms / 60_000) % (24 * 60);
+        let h = total_mins / 60;
+        let m = total_mins % 60;
+        format!("{h:02}:{m:02}")
+    }
 }
 
-/// Returns fractional hour-of-day (`0.0..24.0`) from Unix epoch milliseconds.
+/// Returns fractional local hour-of-day (`0.0..24.0`) using Win32 `GetLocalTime` on Windows (S7).
 #[must_use]
 pub fn current_local_hour(epoch_ms: u64) -> f32 {
-    let total_secs = (epoch_ms / 1_000) % 86_400;
-    (total_secs as f32) / 3600.0
+    #[cfg(windows)]
+    {
+        let _ = epoch_ms;
+        // SAFETY: `GetLocalTime` writes into a valid stack `SYSTEMTIME`.
+        let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        f32::from(st.wHour) + f32::from(st.wMinute) / 60.0 + f32::from(st.wSecond) / 3600.0
+    }
+    #[cfg(not(windows))]
+    {
+        let total_secs = (epoch_ms / 1_000) % 86_400;
+        (total_secs as f32) / 3600.0
+    }
 }
 
 /// Resolves hermetic Antigravity paths using optional `--home` and `--data-dir` overrides.
@@ -789,56 +900,72 @@ pub fn resolve_oc_paths_with_overrides(
     .map_err(|e| e.to_string())
 }
 
-/// Locates the sibling `notchi-hook` / `notchi-hook.exe` executable if not supplied explicitly.
+/// Locates the sibling `notchi-hook` / `notchi-hook.exe` executable next to `current_exe()`.
+///
+/// Never falls back to a bare relative executable name (blocks CWD binary planting, S4).
 #[must_use]
-pub fn default_hook_exe_path() -> PathBuf {
+pub fn default_hook_exe_path() -> Option<PathBuf> {
     let exe_name = if cfg!(windows) {
         "notchi-hook.exe"
     } else {
         "notchi-hook"
     };
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(parent) = cur.parent() {
-            let sibling = parent.join(exe_name);
-            if sibling.exists() {
-                return sibling;
-            }
-        }
-    }
-    PathBuf::from(exe_name)
+    let cur = std::env::current_exe().ok()?;
+    let parent = cur.parent()?;
+    let sibling = parent.join(exe_name);
+    sibling.is_file().then_some(sibling)
 }
 
 #[cfg(has_embedded_hook)]
 const EMBEDDED_HOOK_BYTES: &[u8] = include_bytes!(env!("NOTCHI_EMBEDDED_HOOK_FILE"));
 
-/// Locates sibling `notchi-hook(.exe)`, or in portable builds with an embedded hook
-/// extracts it atomically into `<data_dir>/bin/notchi-hook(.exe)`.
-#[must_use]
-pub fn resolve_or_extract_hook_exe(data_dir: &Path) -> PathBuf {
-    let exe_name = if cfg!(windows) {
-        "notchi-hook.exe"
-    } else {
-        "notchi-hook"
+#[cfg(has_embedded_hook)]
+fn file_matches_bytes_streaming(path: &Path, expected: &[u8]) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
     };
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(parent) = cur.parent() {
-            let sibling = parent.join(exe_name);
-            if sibling.is_file() {
-                return sibling;
+    if meta.len() != expected.len() as u64 {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 8192];
+    let mut offset = 0usize;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return offset == expected.len(),
+            Ok(n) => {
+                let end = offset.saturating_add(n);
+                if end > expected.len() || buf[..n] != expected[offset..end] {
+                    return false;
+                }
+                offset = end;
             }
+            Err(_) => return false,
         }
+    }
+}
+
+/// Locates sibling `notchi-hook(.exe)`, or in portable builds with an embedded hook
+/// extracts it atomically into `<data_dir>/bin/notchi-hook(.exe)` using length + streaming compare.
+#[must_use]
+pub fn resolve_or_extract_hook_exe(data_dir: &Path) -> Option<PathBuf> {
+    if let Some(sibling) = default_hook_exe_path() {
+        return Some(sibling);
     }
     #[cfg(has_embedded_hook)]
     {
-        let target = data_dir.join("bin").join(exe_name);
-        let needs_write = match std::fs::read(&target) {
-            Ok(existing) => existing != EMBEDDED_HOOK_BYTES,
-            Err(_) => true,
+        let exe_name = if cfg!(windows) {
+            "notchi-hook.exe"
+        } else {
+            "notchi-hook"
         };
-        if needs_write {
+        let target = data_dir.join("bin").join(exe_name);
+        if !file_matches_bytes_streaming(&target, EMBEDDED_HOOK_BYTES) {
             if let Err(err) = write_atomic_file(&target, EMBEDDED_HOOK_BYTES) {
                 tracing::warn!(%err, path = %target.display(), "failed extracting embedded notchi-hook");
-                return default_hook_exe_path();
+                return None;
             }
             #[cfg(unix)]
             {
@@ -846,12 +973,12 @@ pub fn resolve_or_extract_hook_exe(data_dir: &Path) -> PathBuf {
                 let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
             }
         }
-        return target;
+        return Some(target);
     }
     #[cfg(not(has_embedded_hook))]
     {
         let _ = data_dir;
-        default_hook_exe_path()
+        None
     }
 }
 
@@ -937,29 +1064,181 @@ pub fn run_install_hooks_with_ipc(
     })
 }
 
-/// Uninstalls `notchi-win` Antigravity hooks and OpenCode plugin cleanly.
-pub fn run_uninstall_hooks(
+/// Uninstalls ONLY `notchi-win` Antigravity hooks (S6).
+pub fn run_uninstall_antigravity_hooks(
     home_override: Option<&Path>,
     data_dir_override: Option<&Path>,
-    opencode_config_override: Option<&Path>,
-    force: bool,
-) -> Result<serde_json::Value, String> {
+) -> Result<String, String> {
     let ag_paths = resolve_ag_paths_with_overrides(home_override, data_dir_override)?;
     let ag_out =
         uninstall_antigravity_hooks(&ag_paths.global_hooks_path, Some(&ag_paths.metadata_path))
             .map_err(|e| e.to_string())?;
+    Ok(format!("{ag_out:?}"))
+}
 
+/// Uninstalls ONLY the `notchi-win` OpenCode plugin (S6).
+pub fn run_uninstall_opencode_plugin(
+    home_override: Option<&Path>,
+    data_dir_override: Option<&Path>,
+    opencode_config_override: Option<&Path>,
+    force: bool,
+) -> Result<String, String> {
     let oc_paths = resolve_oc_paths_with_overrides(
         home_override,
         data_dir_override,
         opencode_config_override,
     )?;
     let oc_out = uninstall_opencode_plugin(&oc_paths, force).map_err(|e| e.to_string())?;
+    Ok(format!("{oc_out:?}"))
+}
 
+/// Uninstalls both `notchi-win` Antigravity hooks and OpenCode plugin cleanly.
+pub fn run_uninstall_hooks(
+    home_override: Option<&Path>,
+    data_dir_override: Option<&Path>,
+    opencode_config_override: Option<&Path>,
+    force: bool,
+) -> Result<serde_json::Value, String> {
+    let ag = run_uninstall_antigravity_hooks(home_override, data_dir_override)?;
+    let oc = run_uninstall_opencode_plugin(
+        home_override,
+        data_dir_override,
+        opencode_config_override,
+        force,
+    )?;
     Ok(serde_json::json!({
-        "antigravity": format!("{ag_out:?}"),
-        "opencode": format!("{oc_out:?}"),
+        "antigravity": ag,
+        "opencode": oc,
     }))
+}
+
+fn is_managed_opencode_plugin_file(path: &Path, custom_ipc: Option<&Path>) -> bool {
+    const MAX_PLUGIN_READ_BYTES: u64 = 256 * 1024;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() > MAX_PLUGIN_READ_BYTES {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    for ver in [OpenCodeApiVersion::V1, OpenCodeApiVersion::V2] {
+        let base = notchi_agents::plugin_template_for_version(ver);
+        if raw == base {
+            return true;
+        }
+        if let Some(ipc) = custom_ipc {
+            if raw == notchi_agents::render_plugin_template(ver, Some(ipc)) {
+                return true;
+            }
+        }
+    }
+    // Also recognize valid portable CUSTOM_IPC_DISCOVERY line normalized back to null.
+    const PREFIX: &str = "const CUSTOM_IPC_DISCOVERY = ";
+    let mut found = false;
+    let mut normalized = String::with_capacity(raw.len());
+    for chunk in raw.split_inclusive('\n') {
+        let (line, eol) = if let Some(s) = chunk.strip_suffix("\r\n") {
+            (s, "\r\n")
+        } else if let Some(s) = chunk.strip_suffix('\n') {
+            (s, "\n")
+        } else {
+            (chunk, "")
+        };
+        if !found {
+            if let Some(rest) = line.strip_prefix(PREFIX) {
+                if let Some(val) = rest.strip_suffix(';') {
+                    if serde_json::from_str::<String>(val).is_ok() {
+                        normalized.push_str(PREFIX);
+                        normalized.push_str("null;");
+                        normalized.push_str(eol);
+                        found = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        normalized.push_str(chunk);
+    }
+    found
+        && (normalized == notchi_agents::plugin_template_for_version(OpenCodeApiVersion::V1)
+            || normalized == notchi_agents::plugin_template_for_version(OpenCodeApiVersion::V2))
+}
+
+/// Probes current Antigravity & OpenCode hook health for populating Settings LEDs (S6).
+#[allow(dead_code)]
+#[must_use]
+pub fn query_integration_status(
+    home_override: Option<&Path>,
+    data_dir_override: Option<&Path>,
+    opencode_config_override: Option<&Path>,
+    custom_ipc_path: Option<&Path>,
+    last_test_hook_result: Option<String>,
+) -> IntegrationStatus {
+    let (ag_health, stale_cli) =
+        match resolve_ag_paths_with_overrides(home_override, data_dir_override) {
+            Ok(ag_paths) => {
+                let h = check_antigravity_health(
+                    &ag_paths.global_hooks_path,
+                    &ag_paths.cli_hooks_path,
+                    &ag_paths.metadata_path,
+                );
+                match h {
+                    AntigravityHealth::Healthy { enabled, .. } => {
+                        if enabled {
+                            (HookHealth::Healthy, false)
+                        } else {
+                            (HookHealth::Disabled, false)
+                        }
+                    }
+                    AntigravityHealth::Missing { .. } => (HookHealth::Missing, false),
+                    AntigravityHealth::StaleBinaryHash { .. } => (HookHealth::Outdated, false),
+                    AntigravityHealth::CorruptJson { .. } => (HookHealth::Corrupt, false),
+                    AntigravityHealth::CliShadowWarning { .. } => {
+                        (HookHealth::CliShadowWarning, true)
+                    }
+                }
+            }
+            Err(_) => (HookHealth::Missing, false),
+        };
+
+    let (oc_health, oc_ver) = match resolve_oc_paths_with_overrides(
+        home_override,
+        data_dir_override,
+        opencode_config_override,
+    ) {
+        Ok(oc_paths) => {
+            let meta = notchi_agents::load_plugin_metadata(&oc_paths.metadata_path)
+                .ok()
+                .flatten();
+            let detected = meta
+                .as_ref()
+                .map(|m| m.api_version)
+                .unwrap_or(OpenCodeApiVersion::Unknown);
+            let health = if !oc_paths.plugin_path.is_file() {
+                HookHealth::Missing
+            } else if is_managed_opencode_plugin_file(&oc_paths.plugin_path, custom_ipc_path) {
+                if meta.is_some() {
+                    HookHealth::Healthy
+                } else {
+                    HookHealth::Outdated
+                }
+            } else {
+                HookHealth::Corrupt
+            };
+            (health, detected)
+        }
+        Err(_) => (HookHealth::Missing, OpenCodeApiVersion::Unknown),
+    };
+
+    IntegrationStatus {
+        antigravity_health: ag_health,
+        opencode_health: oc_health,
+        opencode_detected_version: oc_ver,
+        stale_antigravity_cli_warning: stale_cli,
+        last_test_hook_result,
+    }
 }
 
 /// Runs diagnostic health checks without mutating configuration.
@@ -1009,12 +1288,45 @@ pub fn run_doctor(
     }))
 }
 
-/// Runs a dry-run self-test against the real `notchi-hook` binary.
+fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
+    mut pipe: R,
+    name: &'static str,
+    cap: usize,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let mut out = Vec::with_capacity(256);
+            let mut tmp = [0u8; 1024];
+            loop {
+                match pipe.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let rem = cap.saturating_sub(out.len());
+                        if rem > 0 {
+                            out.extend_from_slice(&tmp[..n.min(rem)]);
+                        }
+                    }
+                }
+            }
+            out
+        })
+        .unwrap_or_else(|_| std::thread::spawn(Vec::new))
+}
+
+/// Runs a bounded dry-run self-test against the real `notchi-hook` binary with `CREATE_NO_WINDOW`
+/// and concurrent stdout/stderr drain threads (S4).
 pub fn run_test_hook(
     hook_exe: &Path,
     ipc_file: Option<&Path>,
     is_stop: bool,
 ) -> Result<serde_json::Value, String> {
+    if !hook_exe.is_absolute() || !hook_exe.is_file() {
+        return Err(format!(
+            "refusing non-absolute or missing hook executable '{}'",
+            hook_exe.display()
+        ));
+    }
     let payload = if is_stop {
         r#"{"hookEventName":"Stop","conversationId":"notchi-test-hook","fullyIdle":true}"#
     } else {
@@ -1032,6 +1344,12 @@ pub fn run_test_hook(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     if let Some(ipc) = ipc_file {
         cmd.arg("--ipc-file").arg(ipc);
     }
@@ -1041,15 +1359,61 @@ pub fn run_test_hook(
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(payload.as_bytes());
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("failed waiting on '{}': {e}", hook_exe.display()))?;
+
+    const MAX_TEST_PIPE_BYTES: usize = 64 * 1024;
+    let stdout_reader = child
+        .stdout
+        .take()
+        .map(|p| spawn_bounded_pipe_reader(p, "notchi-test-out", MAX_TEST_PIPE_BYTES));
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(|p| spawn_bounded_pipe_reader(p, "notchi-test-err", MAX_TEST_PIPE_BYTES));
+
+    let timeout = Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if start.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "hook self-test timed out after {} ms",
+                    timeout.as_millis()
+                ));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed waiting on '{}': {e}", hook_exe.display()));
+            }
+        }
+    };
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let ok = output.status.success() && stdout == expected;
+    let join_bounded = |h: Option<std::thread::JoinHandle<Vec<u8>>>| -> Vec<u8> {
+        let Some(handle) = h else {
+            return Vec::new();
+        };
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while !handle.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if handle.is_finished() {
+            handle.join().unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    };
+    let stdout_bytes = join_bounded(stdout_reader);
+    let _stderr_bytes = join_bounded(stderr_reader);
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
+    let ok = status.success() && stdout == expected;
     Ok(serde_json::json!({
         "ok": ok,
-        "exit_code": output.status.code(),
+        "exit_code": status.code(),
         "stdout": stdout,
         "expected": expected,
         "elapsed_ms": elapsed_ms,
@@ -1185,5 +1549,79 @@ mod tests {
         assert!((snap.usage_rollup.open_code.total_cost_usd.unwrap_or(0.0) - 0.42).abs() < 1e-6);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_records_prune_by_age_and_cap_with_bounded_dedup() {
+        let dir = std::env::temp_dir().join(format!(
+            "notchi-win-rt-prune-{}-{}",
+            std::process::id(),
+            current_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rt = DaemonRuntime::new(
+            dir.clone(),
+            AppConfig::default(),
+            None,
+            None,
+            false,
+            1920.0,
+            1.0,
+            false,
+            None,
+        )
+        .unwrap();
+
+        let now_ms = current_epoch_ms();
+        let old_ms = now_ms.saturating_sub(USAGE_MAX_AGE_MS + 60_000);
+        rt.push_usage_record(
+            UsageRecord {
+                provider: AgentProvider::OpenCode,
+                session_id: "s-old".to_owned(),
+                message_id: Some("old-1".to_owned()),
+                model: Some("test".to_owned()),
+                ts_ms: old_ms,
+                input_tokens: 10,
+                output_tokens: 5,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reported_cost_usd: None,
+                tool_calls: 0,
+                tokens_available: true,
+            },
+            now_ms,
+        );
+        assert!(rt.app_state.usage_records.is_empty());
+
+        for i in 0..(USAGE_MAX_RECORDS + 25) {
+            rt.push_usage_record(
+                UsageRecord {
+                    provider: AgentProvider::OpenCode,
+                    session_id: "s-cap".to_owned(),
+                    message_id: Some(format!("m-{i}")),
+                    model: Some("test".to_owned()),
+                    ts_ms: now_ms,
+                    input_tokens: 1,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    reported_cost_usd: None,
+                    tool_calls: 0,
+                    tokens_available: true,
+                },
+                now_ms,
+            );
+        }
+        assert_eq!(rt.app_state.usage_records.len(), USAGE_MAX_RECORDS);
+        assert!(rt.seen_usage_ids.len() <= USAGE_MAX_RECORDS);
+        assert_eq!(rt.seen_usage_order.len(), rt.seen_usage_ids.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hook_rejects_bare_relative_executable() {
+        let res = run_test_hook(Path::new("notchi-hook.exe"), None, false);
+        assert!(res.is_err());
     }
 }

@@ -47,7 +47,7 @@ const BODY_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Configuration options for starting [`IpcServer`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IpcServerConfig {
     /// Discovery file path (`ipc.json`).
     pub ipc_file: PathBuf,
@@ -57,6 +57,20 @@ pub struct IpcServerConfig {
     pub opencode_enabled: bool,
     /// Enables bearer-authenticated `/v1/debug/*` routes strictly for `--headless` E2E mode.
     pub allow_debug_routes: bool,
+    /// Optional wake callback fired when an IPC event is accepted into the daemon queue.
+    pub on_event: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for IpcServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IpcServerConfig")
+            .field("ipc_file", &self.ipc_file)
+            .field("antigravity_enabled", &self.antigravity_enabled)
+            .field("opencode_enabled", &self.opencode_enabled)
+            .field("allow_debug_routes", &self.allow_debug_routes)
+            .field("on_event", &self.on_event.is_some())
+            .finish()
+    }
 }
 
 struct SharedState {
@@ -64,7 +78,9 @@ struct SharedState {
     token: String,
     allow_debug_routes: bool,
     tx: mpsc::SyncSender<DaemonMessage>,
+    on_event: Option<Arc<dyn Fn() + Send + Sync>>,
     limiter: Mutex<RateLimiter>,
+    unauth_limiter: Mutex<RateLimiter>,
     conns: (Mutex<usize>, Condvar),
 }
 
@@ -80,6 +96,7 @@ pub struct IpcServer {
     started_ms: u64,
     ipc_file: PathBuf,
     token: String,
+    acl_warning: Option<String>,
     stop: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -104,8 +121,31 @@ impl IpcServer {
         let token = bytes_to_lower_hex(&token_bytes);
         token_bytes.zeroize();
 
+        #[allow(unused_mut)]
+        let mut acl_warning: Option<String> = None;
+        #[cfg(windows)]
+        {
+            if let Some(parent) = cfg.ipc_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = std::fs::create_dir_all(parent);
+                if is_notchi_owned_ipc_dir(parent) {
+                    match crate::platform::acl::restrict_dir_to_owner_and_system(parent) {
+                        Ok(crate::platform::acl::AclOutcome::Applied) => {}
+                        Ok(crate::platform::acl::AclOutcome::UnsupportedFilesystem) => {
+                            acl_warning = Some(
+                                "IPC folder is on FAT32/exFAT without NTFS ACLs; bearer token auth remains active"
+                                    .to_owned(),
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, dir = %parent.display(), "failed to restrict IPC parent directory ACL");
+                        }
+                    }
+                }
+            }
+        }
+
         let started_ms = current_epoch_ms();
-        let discovery = IpcDiscovery {
+        let mut discovery = IpcDiscovery {
             version: 1,
             port: bound_port,
             token: token.clone(),
@@ -114,13 +154,26 @@ impl IpcServer {
             opencode_enabled: cfg.opencode_enabled,
             antigravity_enabled: cfg.antigravity_enabled,
         };
-        write_ipc_discovery_atomic(&cfg.ipc_file, &discovery)?;
+        let write_res = write_ipc_discovery_atomic(&cfg.ipc_file, &discovery);
+        discovery.token.zeroize();
+        write_res?;
+
         #[cfg(windows)]
         {
-            if let Err(err) = crate::platform::acl::restrict_file_to_owner_and_system(&cfg.ipc_file)
-            {
-                let _ = remove_ipc_discovery(&cfg.ipc_file);
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, err));
+            match crate::platform::acl::restrict_file_to_owner_and_system(&cfg.ipc_file) {
+                Ok(crate::platform::acl::AclOutcome::Applied) => {}
+                Ok(crate::platform::acl::AclOutcome::UnsupportedFilesystem) => {
+                    if acl_warning.is_none() {
+                        acl_warning = Some(
+                            "ipc.json is on FAT32/exFAT without NTFS ACLs; bearer token auth remains active"
+                                .to_owned(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    let _ = remove_ipc_discovery(&cfg.ipc_file);
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, err));
+                }
             }
         }
 
@@ -129,7 +182,9 @@ impl IpcServer {
             token: token.clone(),
             allow_debug_routes: cfg.allow_debug_routes,
             tx,
+            on_event: cfg.on_event,
             limiter: Mutex::new(RateLimiter::default()),
+            unauth_limiter: Mutex::new(RateLimiter::new(60.0, 32.0, Instant::now())),
             conns: (Mutex::new(0usize), Condvar::new()),
         });
 
@@ -145,9 +200,17 @@ impl IpcServer {
             started_ms,
             ipc_file: cfg.ipc_file,
             token,
+            acl_warning,
             stop,
             accept_thread: Some(accept_thread),
         })
+    }
+
+    /// Returns a non-fatal warning message when `ipc.json` resides on a non-ACL volume (e.g. FAT32/exFAT).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn acl_warning(&self) -> Option<&str> {
+        self.acl_warning.as_deref()
     }
 
     /// Returns the bound loopback port.
@@ -185,6 +248,19 @@ impl IpcServer {
         let _ = remove_ipc_discovery(&self.ipc_file);
         self.token.zeroize();
     }
+}
+
+#[cfg(any(windows, test))]
+fn is_notchi_owned_ipc_dir(dir: &std::path::Path) -> bool {
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    let Some(name) = trimmed.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "notchiwin" | "notchi-win" | "data" | "notchi-win-data"
+    )
 }
 
 fn accept_loop(listener: TcpListener, stop: Arc<AtomicBool>, shared: Arc<SharedState>) {
@@ -287,15 +363,29 @@ fn handle_connection(mut stream: TcpStream, shared: &SharedState) {
 
     let _ = stream.set_read_timeout(Some(BODY_READ_TIMEOUT));
 
-    // Rate-limit all non-trivial HTTP requests.
-    let rate_ok = shared
-        .limiter
-        .lock()
-        .map(|mut l| l.try_acquire())
-        .unwrap_or(false);
-    if !rate_ok {
-        let _ = write_json_error(&mut stream, 429, "Too Many Requests", "rate limit exceeded");
-        return;
+    // Check CSRF/Host/auth using a dedicated unauthenticated limiter BEFORE consuming
+    // the authenticated hook token bucket so local unauth floods cannot starve real hooks (S14).
+    let (host_ok, auth_ok) = precheck_host_and_auth(&headers, shared.bound_port, &shared.token);
+    if !(host_ok && auth_ok) {
+        let unauth_ok = shared
+            .unauth_limiter
+            .lock()
+            .map(|mut l| l.try_acquire())
+            .unwrap_or(false);
+        if !unauth_ok {
+            let _ = write_json_error(&mut stream, 429, "Too Many Requests", "rate limit exceeded");
+            return;
+        }
+    } else {
+        let rate_ok = shared
+            .limiter
+            .lock()
+            .map(|mut l| l.try_acquire())
+            .unwrap_or(false);
+        if !rate_ok {
+            let _ = write_json_error(&mut stream, 429, "Too Many Requests", "rate limit exceeded");
+            return;
+        }
     }
 
     let clean_path = path.split('?').next().unwrap_or(path);
@@ -357,6 +447,39 @@ fn handle_connection(mut stream: TcpStream, shared: &SharedState) {
     }
 }
 
+fn precheck_host_and_auth(
+    headers: &[(&str, &str)],
+    bound_port: u16,
+    expected_token: &str,
+) -> (bool, bool) {
+    let mut host: Option<&str> = None;
+    let mut authorization: Option<&str> = None;
+    let mut host_dup = false;
+    let mut auth_dup = false;
+    for &(name, value) in headers {
+        if name.eq_ignore_ascii_case("origin")
+            || name.eq_ignore_ascii_case("referer")
+            || name.eq_ignore_ascii_case("sec-fetch-site")
+        {
+            return (false, false);
+        }
+        if name.eq_ignore_ascii_case("host") {
+            if host.is_some() {
+                host_dup = true;
+            }
+            host = Some(value);
+        } else if name.eq_ignore_ascii_case("authorization") {
+            if authorization.is_some() {
+                auth_dup = true;
+            }
+            authorization = Some(value);
+        }
+    }
+    let host_ok = !host_dup && is_valid_loopback_host(host, bound_port);
+    let auth_ok = host_ok && !auth_dup && verify_bearer_header(authorization, expected_token);
+    (host_ok, auth_ok)
+}
+
 fn handle_event_post(
     stream: &mut TcpStream,
     method: &str,
@@ -402,6 +525,9 @@ fn handle_event_post(
         .try_send(DaemonMessage::HookEvent(Box::new(envelope)))
     {
         Ok(()) => {
+            if let Some(ref wake) = shared.on_event {
+                wake();
+            }
             let _ = write_http_response(
                 stream,
                 202,
@@ -606,12 +732,9 @@ fn validate_non_body_request(
             }
             authorization = Some(value);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            let lower = value.to_ascii_lowercase();
-            if lower.contains("chunked") || lower.trim() != "identity" {
-                return Err(IpcReject::BadRequest(
-                    "Transfer-Encoding: chunked is rejected".to_owned(),
-                ));
-            }
+            return Err(IpcReject::BadRequest(
+                "Transfer-Encoding header is rejected".to_owned(),
+            ));
         }
     }
     if !is_valid_loopback_host(host, bound_port) {
@@ -644,13 +767,18 @@ enum HeaderReadError {
 }
 
 fn read_header_block(stream: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>), HeaderReadError> {
+    let max_total = MAX_HEADER_BYTES + 4;
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     loop {
-        if buf.len() > MAX_HEADER_BYTES {
+        if buf.len() > max_total {
             return Err(HeaderReadError::TooLarge);
         }
-        let n = match stream.read(&mut chunk) {
+        // Read at most one byte past `MAX_HEADER_BYTES + 4` so oversized headers are rejected
+        // without over-reading into the socket (S14).
+        let remaining = (max_total + 1).saturating_sub(buf.len());
+        let to_read = remaining.min(chunk.len());
+        let n = match stream.read(&mut chunk[..to_read]) {
             Ok(0) => return Err(HeaderReadError::ClosedOrIo),
             Ok(n) => n,
             Err(_) => return Err(HeaderReadError::ClosedOrIo),
@@ -664,6 +792,9 @@ fn read_header_block(stream: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>), Heade
             let leftover = buf.split_off(split);
             buf.truncate(pos);
             return Ok((buf, leftover));
+        }
+        if buf.len() > max_total {
+            return Err(HeaderReadError::TooLarge);
         }
     }
 }
@@ -681,7 +812,7 @@ fn parse_request_head(raw: &str) -> Option<ParsedRequestHead<'_>> {
     let method = parts.next()?;
     let path = parts.next()?;
     let version = parts.next()?;
-    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+    if parts.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         return None;
     }
 
@@ -691,11 +822,11 @@ fn parse_request_head(raw: &str) -> Option<ParsedRequestHead<'_>> {
             continue;
         }
         let (name, value) = line.split_once(':')?;
-        let trimmed_name = name.trim();
-        if trimmed_name.is_empty() {
+        // RFC 9112 §5.1: reject empty names and any whitespace preceding `:` (smuggling defense).
+        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace() || b < 0x21) {
             return None;
         }
-        headers.push((trimmed_name, value.trim()));
+        headers.push((name, value.trim()));
     }
     Some((method, path, headers))
 }
@@ -806,6 +937,7 @@ mod tests {
                 antigravity_enabled: true,
                 opencode_enabled: true,
                 allow_debug_routes: false,
+                on_event: None,
             },
             tx,
         )
@@ -901,12 +1033,29 @@ mod tests {
         );
         assert!(send_raw_http(port, sfs_req.as_bytes()).starts_with("HTTP/1.1 403"));
 
-        // Transfer-Encoding: chunked -> 400
+        // Transfer-Encoding: chunked AND identity -> 400 (S14)
         let chunked_req = format!(
             "POST /v1/event HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
             disc.token
         );
         assert!(send_raw_http(port, chunked_req.as_bytes()).starts_with("HTTP/1.1 400"));
+        let te_identity_req = format!(
+            "POST /v1/event HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nTransfer-Encoding: identity\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            disc.token
+        );
+        assert!(send_raw_http(port, te_identity_req.as_bytes()).starts_with("HTTP/1.1 400"));
+
+        // Whitespace before `:` and unsupported HTTP version -> 400 (S14)
+        let ws_hdr = format!(
+            "POST /v1/event HTTP/1.1\r\nHost : 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\n\r\n",
+            disc.token
+        );
+        assert!(send_raw_http(port, ws_hdr.as_bytes()).starts_with("HTTP/1.1 400"));
+        let bad_ver = format!(
+            "GET /v1/health HTTP/1.9\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\n\r\n",
+            disc.token
+        );
+        assert!(send_raw_http(port, bad_ver.as_bytes()).starts_with("HTTP/1.1 400"));
 
         // Duplicate Content-Type -> 400
         let dup_ct_req = format!(
@@ -914,6 +1063,19 @@ mod tests {
             disc.token
         );
         assert!(send_raw_http(port, dup_ct_req.as_bytes()).starts_with("HTTP/1.1 400"));
+
+        // Unauthenticated flood exhausts unauth_limiter without starving valid POST (S14).
+        let spam_req = format!(
+            "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            "f".repeat(64)
+        );
+        let mut saw_429 = false;
+        for _ in 0..40 {
+            if send_raw_http(port, spam_req.as_bytes()).starts_with("HTTP/1.1 429") {
+                saw_429 = true;
+            }
+        }
+        assert!(saw_429, "expected unauth spam to hit unauth rate limiter");
 
         // Valid POST /v1/event -> 202 Accepted
         let ok_hdr = format!(
@@ -934,5 +1096,23 @@ mod tests {
         server.shutdown();
         assert!(!ipc_path.exists());
         let _ = std::fs::remove_dir_all(ipc_path.parent().unwrap());
+    }
+
+    #[test]
+    fn notchi_owned_ipc_dir_guard_skips_shared_directories() {
+        use std::path::Path;
+        assert!(is_notchi_owned_ipc_dir(Path::new(
+            r"C:\Users\Me\AppData\Local\NotchiWin"
+        )));
+        assert!(is_notchi_owned_ipc_dir(Path::new(
+            "/home/me/.local/state/notchi-win"
+        )));
+        assert!(is_notchi_owned_ipc_dir(Path::new("/tmp/portable/data")));
+        assert!(is_notchi_owned_ipc_dir(Path::new(
+            "/tmp/portable/notchi-win-data"
+        )));
+        assert!(!is_notchi_owned_ipc_dir(Path::new(r"C:\Users\Public")));
+        assert!(!is_notchi_owned_ipc_dir(Path::new(r"C:\Temp")));
+        assert!(!is_notchi_owned_ipc_dir(Path::new("/")));
     }
 }

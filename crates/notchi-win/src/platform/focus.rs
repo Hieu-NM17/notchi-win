@@ -2,9 +2,9 @@
 //!
 //! - `CreateToolhelp32Snapshot` ancestor PID resolution
 //! - `EnumWindows` filtering out `DWMWA_CLOAKED != 0`
-//! - `AllowSetForegroundWindow(target_pid)` (strictly NEVER `ASFW_ANY`)
-//!   -> `SetForegroundWindow` -> `IsHungAppWindow`-guarded `AttachThreadInput`
-//!   -> `FlashWindowEx` fallback (strictly NO `VK_MENU` spoofing!)
+//! - `AllowSetForegroundWindow(target_pid)` (strictly NEVER `ASFW_ANY`) after
+//!   `IsWindow` + PID match re-verification -> `SetForegroundWindow`
+//!   -> `FlashWindowEx` fallback (strictly NO cross-process `AttachThreadInput` or `VK_MENU` spoofing!)
 //! - Browser tab/window selection reusing `notchi_lyrics::pick_window`
 
 use std::collections::HashMap;
@@ -18,11 +18,10 @@ use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumWindows, FlashWindowEx, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, SetForegroundWindow,
-    ShowWindow, FLASHWINFO, FLASHW_CAPTION, FLASHW_TRAY, SW_RESTORE,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+    SetForegroundWindow, ShowWindowAsync, FLASHWINFO, FLASHW_CAPTION, FLASHW_TRAY, SW_RESTORE,
 };
 use windows_core::BOOL;
 
@@ -97,6 +96,10 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     // SAFETY: Standard Win32 window queries on enumerated HWND.
     let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
     if !visible {
+        return TRUE;
+    }
+    // SAFETY: Skip hung foreign windows so title queries cannot stall the UI thread.
+    if unsafe { IsHungAppWindow(hwnd).as_bool() } {
         return TRUE;
     }
     let title = read_window_title(hwnd);
@@ -241,41 +244,35 @@ fn collect_process_names() -> HashMap<u32, String> {
     map
 }
 
-/// Brings `hwnd` to foreground without `ASFW_ANY` or `VK_MENU` spoofing (ADR-001).
+/// Brings `hwnd` to foreground without `ASFW_ANY`, `VK_MENU` spoofing, or cross-process
+/// `AttachThreadInput` (ADR-001, S1).
 fn activate_hwnd(hwnd: HWND, target_pid: u32) -> bool {
     if hwnd.0.is_null() {
         return false;
     }
-    // SAFETY: Standard Win32 window restore & foreground grant scoped strictly to `target_pid`.
+    // SAFETY: Standard Win32 window queries, async restore, and PID-verified foreground grant.
     unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() || IsHungAppWindow(hwnd).as_bool() {
+            return false;
+        }
+        let mut actual_pid: u32 = 0;
+        let tid = GetWindowThreadProcessId(hwnd, Some(&mut actual_pid));
+        if tid == 0 || actual_pid == 0 {
+            return false;
+        }
+        if target_pid != 0 && actual_pid != target_pid {
+            // HWND was destroyed and reused by another process after enumeration.
+            return false;
+        }
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
-        if target_pid != 0 {
-            let _ = AllowSetForegroundWindow(target_pid);
-        }
+        let _ = AllowSetForegroundWindow(actual_pid);
         if SetForegroundWindow(hwnd).as_bool() {
             return true;
         }
 
-        // Guard AttachThreadInput with IsHungAppWindow so a hung target never deadlocks us.
-        if !IsHungAppWindow(hwnd).as_bool() {
-            let cur_tid = GetCurrentThreadId();
-            let tgt_tid = GetWindowThreadProcessId(hwnd, None);
-            if tgt_tid != 0 && tgt_tid != cur_tid {
-                use windows::Win32::System::Threading::AttachThreadInput;
-                let attached = AttachThreadInput(cur_tid, tgt_tid, true).as_bool();
-                let focused = SetForegroundWindow(hwnd).as_bool();
-                if attached {
-                    let _ = AttachThreadInput(cur_tid, tgt_tid, false);
-                }
-                if focused {
-                    return true;
-                }
-            }
-        }
-
-        // Non-invasive fallback: flash taskbar button/caption.
+        // Non-invasive fallback: flash taskbar button/caption without cross-process input attach.
         let fwi = FLASHWINFO {
             cbSize: u32::try_from(size_of::<FLASHWINFO>()).unwrap_or(0),
             hwnd,

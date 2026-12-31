@@ -13,6 +13,8 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Arc;
 
 use notchi_protocol::{HitTestFrame, MAX_SURFACE_HEIGHT_DP, MAX_SURFACE_WIDTH_DP};
 use notchi_ui::MonitorChoice;
@@ -33,9 +35,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer, PostMessageW,
     RegisterClassExW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, UpdateLayeredWindow, GWLP_USERDATA, GWL_EXSTYLE, HTCLIENT, HTNOWHERE, HWND_TOPMOST,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WA_INACTIVE, WHEEL_DELTA, WM_ACTIVATE,
+    WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -50,11 +53,33 @@ pub const WM_APP_WAKE: u32 = WM_APP + 3;
 /// `WM_MOUSELEAVE` constant from `Win32_UI_Controls`.
 const WM_MOUSELEAVE_MSG: u32 = windows::Win32::UI::Controls::WM_MOUSELEAVE;
 
+/// Thread-safe handle allowing background workers to wake the Win32 UI loop cleanly.
+/// Cleared to `0` before `OverlayWindows::drop` destroys `helper`.
+#[derive(Clone)]
+pub struct WakeHandle {
+    helper_hwnd: Arc<AtomicIsize>,
+}
+
+impl WakeHandle {
+    /// Posts `WM_APP_WAKE` to the helper HWND if still alive.
+    pub fn post_wake(&self) {
+        let raw = self.helper_hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut c_void);
+            // SAFETY: `PostMessageW` is thread-safe; `helper_hwnd` is zeroed prior to destroy.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_WAKE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
 /// Events delivered from panic-free Win32 WndProcs into the UI loop queue.
 #[derive(Debug, Clone, Copy)]
 pub enum WindowEvent {
     PointerMoveDip { x: f32, y: f32 },
     PointerDownDip { x: f32, y: f32 },
+    MouseWheelDip { delta_dp: f32 },
     PointerLeave,
     LeaveCheckTimer,
     DisplayChanged,
@@ -110,6 +135,7 @@ pub struct OverlayWindows {
     pub origin_x_px: i32,
     pub origin_y_px: i32,
     sink_ptr: *mut WndSink,
+    wake_hwnd: Arc<AtomicIsize>,
     mask_buf: Vec<u32>,
     last_keyboard_focus: bool,
     leave_timer_active: bool,
@@ -248,6 +274,8 @@ impl OverlayWindows {
             let _ = ShowWindow(visual, SW_SHOWNOACTIVATE);
         }
 
+        let wake_hwnd = Arc::new(AtomicIsize::new(helper.0 as isize));
+
         Ok(Self {
             island,
             visual,
@@ -258,6 +286,7 @@ impl OverlayWindows {
             origin_x_px,
             origin_y_px,
             sink_ptr,
+            wake_hwnd,
             mask_buf,
             last_keyboard_focus: false,
             leave_timer_active: false,
@@ -339,7 +368,8 @@ impl OverlayWindows {
                 (*self.sink_ptr).wants_keyboard_focus = wants_focus;
             }
         }
-        // SAFETY: Mutates only `WS_EX_NOACTIVATE` on input window (never click-through styles!).
+        // SAFETY: Mutates only `WS_EX_NOACTIVATE` on input window (never click-through styles!),
+        // then flushes cached window frame/style flags via `SWP_FRAMECHANGED`.
         unsafe {
             let ex = GetWindowLongPtrW(self.island, GWL_EXSTYLE);
             let next = if wants_focus {
@@ -348,6 +378,15 @@ impl OverlayWindows {
                 ex | (WS_EX_NOACTIVATE.0 as isize)
             };
             SetWindowLongPtrW(self.island, GWL_EXSTYLE, next);
+            let _ = SetWindowPos(
+                self.island,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
         }
     }
 
@@ -401,18 +440,25 @@ impl OverlayWindows {
         );
     }
 
+    /// Returns a cloneable thread-safe wake handle cleared automatically on Drop.
+    #[must_use]
+    pub fn wake_handle(&self) -> WakeHandle {
+        WakeHandle {
+            helper_hwnd: Arc::clone(&self.wake_hwnd),
+        }
+    }
+
     /// Posts a wake event to the helper HWND from background threads.
     #[allow(dead_code)]
     pub fn post_wake(&self) {
-        // SAFETY: `PostMessageW` is thread-safe for live HWNDs.
-        unsafe {
-            let _ = PostMessageW(Some(self.helper), WM_APP_WAKE, WPARAM(0), LPARAM(0));
-        }
+        self.wake_handle().post_wake();
     }
 }
 
 impl Drop for OverlayWindows {
     fn drop(&mut self) {
+        // Zero wake handle before destroying `helper` so background workers stop posting.
+        self.wake_hwnd.store(0, Ordering::Release);
         // SAFETY: Clear user-data pointers before destroying HWNDs so no callback touches freed state.
         unsafe {
             SetWindowLongPtrW(self.island, GWLP_USERDATA, 0);
@@ -572,6 +618,16 @@ unsafe extern "system" fn island_wndproc(
                 let _ = sink.tx.send(WindowEvent::PointerDownDip { x, y });
                 return LRESULT(0);
             }
+            WM_MOUSEWHEEL => {
+                let wheel = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                let denom = (WHEEL_DELTA as f32).max(1.0);
+                // Positive `delta_dp` scrolls DOWN (#108 convention); Windows wheel-down is negative.
+                let delta_dp = -(wheel / denom) * 36.0;
+                if delta_dp.abs() > 0.01 {
+                    let _ = sink.tx.send(WindowEvent::MouseWheelDip { delta_dp });
+                }
+                return LRESULT(0);
+            }
             m if m == WM_MOUSELEAVE_MSG => {
                 sink.tracking_leave = false;
                 let _ = sink.tx.send(WindowEvent::PointerLeave);
@@ -581,7 +637,7 @@ unsafe extern "system" fn island_wndproc(
                 let state = (wparam.0 & 0xFFFF) as u32;
                 if state == WA_INACTIVE && !sink.wants_keyboard_focus {
                     // SAFETY: Restores `WS_EX_NOACTIVATE` on `island` when deactivated without
-                    // active keyboard focus; never touches click-through flags.
+                    // active keyboard focus and flushes frame style cache via `SWP_FRAMECHANGED`.
                     unsafe {
                         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                         if (ex & (WS_EX_NOACTIVATE.0 as isize)) == 0 {
@@ -589,6 +645,19 @@ unsafe extern "system" fn island_wndproc(
                                 hwnd,
                                 GWL_EXSTYLE,
                                 ex | (WS_EX_NOACTIVATE.0 as isize),
+                            );
+                            let _ = SetWindowPos(
+                                hwnd,
+                                None,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE
+                                    | SWP_NOSIZE
+                                    | SWP_NOZORDER
+                                    | SWP_NOACTIVATE
+                                    | SWP_FRAMECHANGED,
                             );
                         }
                     }

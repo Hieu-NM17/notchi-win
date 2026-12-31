@@ -180,12 +180,9 @@ pub fn validate_http_request<'a>(
             }
             authorization = Some(value);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            let lower = value.to_ascii_lowercase();
-            if lower.contains("chunked") || lower.trim() != "identity" {
-                return Err(IpcReject::BadRequest(
-                    "Transfer-Encoding: chunked is rejected".to_string(),
-                ));
-            }
+            return Err(IpcReject::BadRequest(
+                "Transfer-Encoding header is rejected".to_string(),
+            ));
         } else if name.eq_ignore_ascii_case("content-type") {
             content_type = Some(value);
         } else if name.eq_ignore_ascii_case("content-length") {

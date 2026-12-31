@@ -32,7 +32,7 @@ CLOSED NOTCH (34 dp tall, circular 6 dp concave ears; W_max = min(460, 0.36 * W_
 
 EXPANDED PANEL (anchored inside fixed-max 624×432 dp DirectComposition surface)
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│  [Pin]  [Mute]     [Notchi ●]  [Lyrics]  [Usage]  [Settings]            [×]  │  <- 36 dp header
+│  [Pin]  [Mute]     [Notchi ●] [Lyrics] [Usage] [Settings]   [G|A]       [×]  │  <- 36 dp header
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ TAB 1 — Notchi (480×420 dp)          │ TAB 2 — Lyrics (560×340 dp split)     │
 │ ╔══════════════════════════════════╗ │ ┌───────────────┬───────────────────┐ │
@@ -45,23 +45,62 @@ EXPANDED PANEL (anchored inside fixed-max 624×432 dp DirectComposition surface)
 │ • Subagents: +2 mini cards           │ │ [+0.5s] (Sft) │   offset comp.)   │ │
 │ Footer: OpenCode $X.XX · AG N/A      │ └───────────────┴───────────────────┘ │
 ├──────────────────────────────────────┼───────────────────────────────────────┤
-│ TAB 3 — Usage (480×400 dp)           │ TAB 4 — Settings (480×420 dp)         │
-│ [All] [Antigravity] [OpenCode]       │ ● Antigravity Hooks  [Install][Test]  │
-│ Range: [24h] [7d] [30d]              │   (warns on stale antigravity-cli)    │
-│ ▆▆█▄▇  Stacked Token / USD Chart     │ ● OpenCode Plugin [Auto/V1/V2][Inst.] │
-│ OpenCode: USD + 5-bucket tokens      │ Closed Notch Mode & Lyrics toggle     │
+│ TAB 3 — Usage (480×400 dp)           │ TAB 4 — Settings (480×420 dp, scroll) │
+│ [All] [Antigravity] [OpenCode]       │ Style: [ Google M3 ] [ Anthropic ]    │
+│ Window: [Session|Today|7d|30d]       │ ● Antigravity [Install][Test][Uninst.]│
+│ ▆▆█▄▇  Stacked Token / USD Chart     │ ● OpenCode [Auto/V1/V2][Inst.][Unin.] │
+│ OpenCode: USD + 5-bucket tokens      │ Hotkey: Win+Shift+N · Closed Mode     │
 │ Antigravity: "Session / Tool         │ Privacy: [x] SponsorBlock  [ ] NetEase│
 │   Activity · Tokens N/A"             │          [ ] YT TimedText  [ ] UIA URL│
-│ Top-5 models breakdown               │ Emotion: Local / Opt-in DPAPI LLM     │
-│                                      │ Sky/Terrain · Reduced Motion · Monitor│
+│ Top-5 models breakdown               │ Emotion · Sky/Terrain · Reduced Motion│
 └──────────────────────────────────────┴───────────────────────────────────────┘
 ```
 
 ---
 
+## Dual UI Directions (v0.3.0)
+
+`notchi-win` ships **two genuinely distinct, user-switchable design systems** for the opened overlay (`DesignStyle::{Google, Anthropic}` persisted in `settings.json` with tolerant deserialization). Both pass **WCAG 2.1 AA** text contrast and share zero new `ScenePrimitive` variants for full Direct2D / GDI software-fallback parity:
+
+| Direction | Palette & Surface Hierarchy | Typography (`vi-VN` Safe) | Chrome, Corners & Controls |
+|---|---|---|---|
+| **Google Standard** (`DesignStyle::Google`, M3 Dark Tonal) | `#10131A` → `#181C24` → `#222733` → `#2D3342` (solid `a=255` containers, `a=245` shell); `#A8C7FA` / `#1B3A6B` primary, `#81C995` secondary, `#D0BCFF` tertiary, `#F2B8B5` / `#601410` error, `#FDD663` warning; `outline` `#8E97AB`. | `Segoe UI Variable Display` / `Segoe UI` (`>= 1.25` line height) + `Cascadia Mono` / `Consolas`. | `0 dp` resting card borders (tonal steps), `r=16` panels, `r=12` wells, `r=8` compact buttons (`<= 24 dp`), stadium nav capsule / `Play/Pause` / M3 switches (`pure-geometry` thumb cues), inactive lyrics `0.60`/`0.55` alpha. |
+| **Anthropic Standard** (`DesignStyle::Anthropic`, Warm Ink Editorial) | `#141413` → `#1D1C1A` → `#252421` → `#2B2926`; `#FAF9F5` parchment, `#B0AEA5` mid-gray, `#D97757` terracotta clay (`#141413` dark ink = **`5.90:1`**), `#6A9BCC` slate blue, `#97AC7B` `sageText`, `#B5483A` crimson `Dismiss` (`#FAF9F5` = **`5.04:1`**); `#302E2A` hairlines, lifted `#7A756B` interactive outline (`>= 3.17:1`). | **`Cambria`** (MS codepage `1258 Vietnamese` + lining numerals, not `Georgia`!) → `Palatino Linotype` → `Georgia` (`>= 1.32–1.35` serif line height) for titles, active karaoke lyric & `72 dp` usage hero; `Segoe UI` chrome; `Cascadia Mono` tags. | Stepped architectural corners (`r=4` switches/tags, `r=6` buttons/chips, `r=8–10` cards/panels), flat header with **`2 dp` terracotta active tab underline** (no filled pill), optional warm dusk `AutoSolar` sky, inactive lyrics `0.65`/`0.50` alpha. |
+
+- **Instant Switching (3 entry points):**
+  1. **Header `G|A` toggle** — single whole-button `42×24 dp` cycle control sitting cleanly inside the `480 dp` header.
+  2. **Settings 2-column preview card** — clickable live swatches + typography sample at the top of **Settings**.
+  3. **System Tray menu** — `Style: Google` / `Style: Anthropic` quick-switch items (`MF_CHECKED`), persisted via `runtime.apply_ui_action`.
+- **Collapsed `34 dp` notch stays bezel-stealth:** near-black OLED outer shell with subtle inner accent adaptation (usage ring, active lyric sweep, progress hairline fallback, sleeping dot) — zero loud outer border.
+- **Global Toggle Hotkey:** **`Win+Shift+N`** (fixed stale `Ctrl+Alt+N` label).
+- **Accessibility & Input:** hover/pressed/focus-ring visuals, `>= 24 dp` minimum hit-target heights (full clickable toggle rows), pure-geometry switch indicators (crisp at 100% DPI), and mouse-wheel scrolling (`WM_MOUSEWHEEL`) with scroll-viewport `HitZone` clipping so off-viewport buttons never steal header clicks.
+
+**VI:** Từ bản v0.3.0, `notchi-win` hỗ trợ chuyển đổi tức thì giữa 2 phong cách **Google Standard (M3 Dark)** và **Anthropic Standard (Warm Ink Editorial)** ngay trên thanh tiêu đề (`G|A`), thẻ xem trước 2 cột trong **Settings**, hoặc **System Tray**. Dùng `Cambria` (hỗ trợ đầy đủ bảng mã `1258 Vietnamese` và số thẳng hàng) thay cho `Georgia` để dấu tiếng Việt sắc nét. Phím tắt bật/tắt toàn cục: **`Win+Shift+N`**.
+
+---
+
+## Windows System Safety Hardening (v0.3.0)
+
+Ratified unanimously (`5/5`) by the v0.3.0 UI & Windows Safety Council ([`docs/COUNCIL_UI_AND_SAFETY_LOG.md`](docs/COUNCIL_UI_AND_SAFETY_LOG.md), `S1–S15`):
+
+- **Deadlock-free window focus (`S1`):** Dropped cross-process `AttachThreadInput`; switched `ShowWindow` to `ShowWindowAsync`; verifies `IsWindow` + PID match before `AllowSetForegroundWindow`; guards `IsHungAppWindow` in `enum_windows_cb` and activation.
+- **Memory-safe tray chimes (`S2`):** Immutable `'static` `OnceLock` WAV bank backing `PlaySoundW(SND_MEMORY | SND_ASYNC)` + async stop on drop (zero UAF or UI-thread stalls).
+- **Non-blocking lyrics & instant wake (`S3`, `S8`):** Dedicated bounded `LyricsWorker` thread (generation-ID cancel-stale) triggered on SMTC track change and `RetryLyrics`; `post_wake()` wakes UI immediately from IPC/SMTC/Lyrics threads; `SWP_FRAMECHANGED` after `GWL_EXSTYLE` changes.
+- **Subprocess & path hardening (`S4`):** `PATH`-only `opencode` lookup (skips CWD), removes bare `"notchi-hook.exe"` fallback, sets `CREATE_NO_WINDOW`, and drains `stdout` concurrently with hard timeout/kill.
+- **Safe portable USB & NTFS ACLs (`S5`):** Checks `GetVolumeInformationW(FILE_PERSISTENT_ACLS)`; applies owner+SYSTEM DACL via non-reparse handle (`SetSecurityInfo`) on NTFS; shows a visible theme-colored warning instead of deleting `ipc.json` on FAT32/exFAT drives.
+- **Live health LEDs & clean portable removal (`S6`):** Refreshes integration health at boot and after actions; splits `UninstallAntigravityHooks` vs `UninstallOpenCodePlugin` with dedicated Uninstall buttons in **Settings** and **Tray**.
+- **Local clock & bounded memory (`S7`):** Uses Windows `GetLocalTime` (fixing 7 h UTC drift in UTC+7 Vietnam clock and `AutoSolar` sky) and prunes `usage_records` (`> 30 d` / max `10,000`).
+- **COM, Direct2D, GDI & SQLite safety (`S9`, `S10`, `S12`, `S13`):** Drops SMTC COM `manager` strictly before `CoUninitialize()` + retry backoff & snapshot dedup; clears `text_cache` whenever `gpu = None`, tracks `ClipKind::Skipped`, reuses `hl_brush`, caches `sw_draw_text_gdi` handles & syncs `UiSansDisplay`/`UiSerif` fonts; offloads SQLite polling, checks `SQLITE_DONE`/`query_only`, and normalizes `\\?\` & UNC URIs.
+- **Atomic config & hardened loopback IPC (`S11`, `S14`):** `create_new(true)` unique temp + `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` + corrupt `settings.json` backup; checks `Host` + bearer auth before rate-limiter tokens, rejects `Transfer-Encoding` / malformed HTTP headers, caps header reads strictly, and zeroizes cloned `discovery.token`.
+- **Portable `.exe`-only CI & manifest sync (`S15`):** Publishes strictly 3 standalone portable `.exe` assets (zero `.zip`), checks `notchi-win.manifest` version parity, and runs banned-crate audits on both Linux GNU and Windows MSVC.
+
+---
+
 ## Architecture & Council-Ratified ADRs
 
-Design decisions were debated and ratified across 3 rounds by a 5-member Architecture Council (**8/8 ADRs ratified** — see [`docs/COUNCIL_DEBATE_LOG.md`](docs/COUNCIL_DEBATE_LOG.md)):
+Design decisions were debated and ratified unanimously across two 5-member Councils:
+- **v0.1.0 Foundation (`8/8 ADRs`):** [`docs/COUNCIL_DEBATE_LOG.md`](docs/COUNCIL_DEBATE_LOG.md)
+- **v0.3.0 Dual UI & Windows Safety (`21 ratified 5/5`, `3 rejected 0/5`):** [`docs/COUNCIL_UI_AND_SAFETY_LOG.md`](docs/COUNCIL_UI_AND_SAFETY_LOG.md)
 
 | ADR | Topic | Key Ratified Decision |
 |---|---|---|
@@ -89,27 +128,27 @@ Design decisions were debated and ratified across 3 rounds by a 5-member Archite
 
 ## Setup / Cài đặt
 
-### 1. Install on Windows 10/11 (PowerShell)
+### 1. Run on Windows 10/11 (Portable `.exe` Only)
 
-Download or extract a release bundle containing `notchi-win.exe`, `notchi-hook.exe`, `SHA256SUMS.txt`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `scripts/install-windows.ps1`:
+Download the single portable `.exe` matching your architecture from **GitHub Releases** — no installer or `.zip` extraction required:
+
+- **`notchi-win-v<version>-windows-x64-portable.exe`** (`x86_64-pc-windows-msvc`, **recommended**)
+- **`notchi-win-v<version>-windows-arm64-portable.exe`** (`aarch64-pc-windows-msvc`, ARM64)
+- **`notchi-win-v<version>-windows-x64-gnu-portable.exe`** (`x86_64-pc-windows-gnu`, MinGW-w64 x64)
+
+Launch the `.exe` directly: settings, lyrics cache, and `ipc.json` stay next to it in `.\notchi-win-data\`, and the embedded `notchi-hook.exe` is extracted into `.\notchi-win-data\bin\` on demand. Toggle the notch anytime with **`Win+Shift+N`**, switch UI style via **`G|A`** / **Settings** / **Tray**, and detach hooks cleanly via **Settings → Uninstall** or **Tray → Uninstall Hooks** before deleting the `.exe`.
+
+*(For source/dev builds, [`scripts/install-windows.ps1`](scripts/install-windows.ps1) and [`scripts/portable-hooks.ps1`](scripts/portable-hooks.ps1) remain in the repository for optional scripted setup or removal.)*
 
 ```powershell
-# Safe per-user install to %LOCALAPPDATA%\Programs\NotchiWin (verifies SHA-256 + installs hooks)
-.\install-windows.ps1 -CreateStartMenuShortcut -EnableAutostart
+# Optional scripted install from a local dev build
+.\scripts\install-windows.ps1 -SourceDir .\target\x86_64-pc-windows-gnu\release -SkipChecksumVerification
 
-# Optional: force OpenCode plugin version (default: auto)
-.\install-windows.ps1 -OpenCodeVersion v2
-
-# Local dev build without SHA256SUMS.txt
-.\install-windows.ps1 -SourceDir .\target\x86_64-pc-windows-gnu\release -SkipChecksumVerification
-
-# Clean uninstall (removes only "notchi-win" hooks/plugin, keeps all user hooks!)
-.\install-windows.ps1 -Uninstall
-# Also delete %LOCALAPPDATA%\NotchiWin caches/config:
-.\install-windows.ps1 -Uninstall -PurgeData
+# Optional clean uninstall (removes only "notchi-win" hooks/plugin, keeps all user hooks!)
+.\scripts\install-windows.ps1 -Uninstall
 ```
 
-> **Path safety / An toàn đường dẫn:** `install-windows.ps1` and `notchi-win.exe install-hooks` reject paths containing `cmd /c` metacharacters (`% & < > | ^ ! ( ) " ; \r \n \0`) — including `C:\Program Files (x86)\...`. Use `%LOCALAPPDATA%\Programs\NotchiWin` (default).
+> **Path safety / An toàn đường dẫn:** `install-windows.ps1` and `notchi-win.exe install-hooks` reject paths containing `cmd /c` metacharacters (`% & < > | ^ ! ( ) " ; \r \n \0`) — including `C:\Program Files (x86)\...`. Place portable `.exe` files in a clean folder path (e.g. `D:\Tools\NotchiWin\`).
 
 ### 2. Antigravity Setup
 
@@ -202,43 +241,38 @@ bash -n scripts/check_pe.sh
 
 | Scope | Status | Evidence / Notes |
 |---|---|---|
-| `notchi-protocol` | Verified (Wave 5) | `42 passed, 0 failed`, `#![forbid(unsafe_code)]`, dual-target Clippy `-D warnings` clean |
-| `notchi-ui` | Verified (Wave 5) | `39 passed, 0 failed`, `#![forbid(unsafe_code)]`, dual-target Clippy `-D warnings` clean |
-| `notchi-agents` | Verified (Wave 5) | `42 passed, 0 failed`, `#![forbid(unsafe_code)]`, Node `v22.23.5` `node --check` + ESM `import()` clean for both V1 & V2 |
-| `notchi-lyrics` | Verified (Wave 5) | `50 passed, 0 failed`, `#![forbid(unsafe_code)]`, `--no-default-features` clean, dual-target Clippy `-D warnings` clean |
-| `notchi-hook` & `notchi-win` | Verified (Wave 5) | `notchi-hook`: `23 passed`; `notchi-win`: `8 unit + 2 live E2E` (**total: `206 passed, 0 failed`**); PE32+ `scripts/check_pe.sh` PASS: `notchi-win.exe` **`4,110,848 B` (`3.92 MiB`)**, `notchi-hook.exe` **`497,055 B` (`485.4 KiB`)**, combined **`4.39 MiB`** (`0x0160`, `.rsrc`, System32-only DLLs) |
+| `notchi-protocol` | Verified (v0.1.0 baseline) | `42 passed, 0 failed`, `#![forbid(unsafe_code)]`, dual-target Clippy `-D warnings` clean |
+| `notchi-ui` | Verified (v0.1.0 baseline) | `39 passed, 0 failed`, `#![forbid(unsafe_code)]`, dual-target Clippy `-D warnings` clean |
+| `notchi-agents` | Verified (v0.1.0 baseline) | `42 passed, 0 failed`, `#![forbid(unsafe_code)]`, Node `v22.23.5` `node --check` + ESM `import()` clean for both V1 & V2 |
+| `notchi-lyrics` | Verified (v0.1.0 baseline) | `50 passed, 0 failed`, `#![forbid(unsafe_code)]`, `--no-default-features` clean, dual-target Clippy `-D warnings` clean |
+| `notchi-hook` & `notchi-win` | Verified (v0.1.0 baseline) | `notchi-hook`: `23 passed`; `notchi-win`: `8 unit + 2 live E2E` (**total: `206 passed, 0 failed`**); PE32+ `scripts/check_pe.sh` PASS: `notchi-win.exe` **`4,110,848 B` (`3.92 MiB`)**, `notchi-hook.exe` **`497,055 B` (`485.4 KiB`)**, combined **`4.39 MiB`** (`0x0160`, `.rsrc`, System32-only DLLs) |
+| v0.3.0 Dual UI, `S1–S15` & portable CI | In progress / pending Wave 4 | `release.yml` & `ci.yml` updated to portable-`.exe`-only + MSVC banned-crate audit + manifest version check; final v0.3.0 test/size metrics run once Wave 3 code lands |
 | Windows 10/11 visual DComp / Acrylic / SMTC / DPI | Manual hardware step | Pending real Windows 10/11 runtime check (Wine 9.0 is advisory only) |
 
 ---
 
 ## Releases & Auto-Release (CI/CD)
 
-Prebuilt Windows bundles are published automatically on **GitHub Releases** (`https://github.com/Hieu-NM17/notchi-win/releases`):
+Beginning with **v0.3.0**, GitHub Releases (`https://github.com/Hieu-NM17/notchi-win/releases`) ship **strictly standalone portable `.exe` binaries** — zero `.zip` archives and zero extra asset clutter (all **SHA-256 checksums** are published directly inside each release's notes):
 
-| File | Target | Edition |
+| File | Target | Notes |
 |---|---|---|
-| `notchi-win-v<version>-windows-x64.zip` | `x86_64-pc-windows-msvc` | Standard installer bundle (**recommended**) |
-| `notchi-win-v<version>-windows-x64-portable.zip` | `x86_64-pc-windows-msvc` | Portable folder (`.\data\`, zero `%LOCALAPPDATA%`) |
-| `notchi-win-v<version>-windows-x64-portable.exe` | `x86_64-pc-windows-msvc` | Single-file portable exe (embedded `notchi-hook.exe`) |
-| `notchi-win-v<version>-windows-arm64.zip` | `aarch64-pc-windows-msvc` | Standard installer bundle (ARM64) |
-| `notchi-win-v<version>-windows-arm64-portable.zip` | `aarch64-pc-windows-msvc` | Portable folder (ARM64) |
+| `notchi-win-v<version>-windows-x64-portable.exe` | `x86_64-pc-windows-msvc` | Single-file portable exe (**recommended**) |
 | `notchi-win-v<version>-windows-arm64-portable.exe` | `aarch64-pc-windows-msvc` | Single-file portable exe (ARM64) |
-| `notchi-win-v<version>-windows-x64-gnu.zip` | `x86_64-pc-windows-gnu` | Standard MinGW-w64 cross-compiled x64 |
-| `notchi-win-v<version>-windows-x64-gnu-portable.zip` | `x86_64-pc-windows-gnu` | Portable folder MinGW-w64 x64 |
-| `SHA256SUMS.txt` | Checksums | SHA-256 checksums for all release assets |
+| `notchi-win-v<version>-windows-x64-gnu-portable.exe` | `x86_64-pc-windows-gnu` | Single-file portable exe (MinGW-w64 cross-compiled x64) |
 
-- **Standard install:** Extract `*-windows-x64.zip` and run `.\install-windows.ps1` in PowerShell.
-- **Portable folder:** Extract `*-portable.zip` anywhere and launch `notchi-win.exe` — settings, lyrics cache, and `ipc.json` stay in `.\data\`, and `portable.mode` disables Windows Registry autostart writes. Run `.\portable-hooks.ps1` (or `.\portable-hooks.ps1 -Disable`) to attach/detach Antigravity & OpenCode hooks directly to that portable folder.
-- **Single-file portable:** Drop `*-portable.exe` anywhere and run it directly — state lives in `.\notchi-win-data\`, and the embedded `notchi-hook.exe` is extracted into `.\notchi-win-data\bin\` on demand.
+- **Zero-install portable execution:** Drop the `.exe` into any clean folder path and launch it — settings, lyrics cache, and `ipc.json` stay beside the executable in `.\notchi-win-data\`, and the embedded `notchi-hook.exe` is extracted into `.\notchi-win-data\bin\` on demand.
+- **Clean removal:** Use **Settings → Uninstall** or **Tray → Uninstall Hooks** to detach Antigravity and OpenCode hooks before deleting the `.exe`.
 
 ### Automatic release on new versions
 
-[`.github/workflows/release.yml`](.github/workflows/release.yml) runs automatically on every push to `main` (and on `v*.*.*` tag pushes or manual `workflow_dispatch`). Whenever `[workspace.package].version` in `Cargo.toml` does not yet have a matching GitHub Release `v<version>`, Actions validates `.rc` versions, builds & tests all 3 targets (both Standard and Portable editions), runs PE32+ checks, and publishes the release automatically.
+[`.github/workflows/release.yml`](.github/workflows/release.yml) runs automatically on every push to `main` (and on `v*.*.*` tag pushes or manual `workflow_dispatch`). Whenever `[workspace.package].version` in `Cargo.toml` does not yet have a matching GitHub Release `v<version>`, Actions validates `.rc` **and** `crates/notchi-win/res/notchi-win.manifest` (`version="<X.Y.Z>.0"`), runs full QA & banned-crate audits on both Linux GNU and Windows MSVC, builds strictly the 3 portable `.exe` binaries with embedded `notchi-hook.exe` (`< 12 MiB` / `< 1 MiB`), runs PE32+ checks, and publishes the release automatically with embedded SHA-256 checksums.
 
 To cut a new release:
 
 ```bash
 ./scripts/bump-version.sh 0.3.0
+# Also ensure crates/notchi-win/res/notchi-win.manifest has version="0.3.0.0"
 git commit -am "chore(release): bump version to 0.3.0"
 git push origin main
 ```

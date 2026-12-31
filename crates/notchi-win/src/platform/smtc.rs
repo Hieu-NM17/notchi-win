@@ -152,9 +152,19 @@ pub struct SmtcWorker {
 
 impl SmtcWorker {
     /// Spawns the `COINIT_MULTITHREADED` SMTC reader/command thread.
+    #[allow(dead_code)]
     pub fn spawn(
         update_tx: mpsc::SyncSender<SmtcUpdate>,
         origin: Instant,
+    ) -> std::io::Result<Self> {
+        Self::spawn_with_wake(update_tx, origin, None)
+    }
+
+    /// Spawns the SMTC worker thread with an optional wake callback fired when updates arrive.
+    pub fn spawn_with_wake(
+        update_tx: mpsc::SyncSender<SmtcUpdate>,
+        origin: Instant,
+        on_update: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> std::io::Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel(64);
         let stop = Arc::new(AtomicBool::new(false));
@@ -162,7 +172,7 @@ impl SmtcWorker {
 
         let handle = thread::Builder::new()
             .name("notchi-smtc".to_owned())
-            .spawn(move || smtc_thread_main(stop_bg, cmd_rx, update_tx, origin))?;
+            .spawn(move || smtc_thread_main(stop_bg, cmd_rx, update_tx, origin, on_update))?;
 
         Ok(Self {
             stop,
@@ -205,98 +215,175 @@ impl Drop for SmtcWorker {
     }
 }
 
+fn snapshots_equivalent(a: &MediaSnapshot, b: &MediaSnapshot) -> bool {
+    let pos_same = if a.is_playing || b.is_playing {
+        (a.position_s - b.position_s).abs() < 0.05
+    } else {
+        (a.position_s - b.position_s).abs() < 0.01
+    };
+    a.track_key == b.track_key
+        && a.app_id == b.app_id
+        && a.title == b.title
+        && a.artist == b.artist
+        && a.album == b.album
+        && (a.duration_s - b.duration_s).abs() < 0.01
+        && pos_same
+        && a.is_playing == b.is_playing
+        && (a.playback_rate - b.playback_rate).abs() < 0.001
+        && a.kind == b.kind
+        && a.controls == b.controls
+        && a.art_width == b.art_width
+        && a.art_height == b.art_height
+        && a.art_image_key == b.art_image_key
+        && a.video_id == b.video_id
+}
+
+fn send_smtc_update(
+    update_tx: &mpsc::SyncSender<SmtcUpdate>,
+    on_update: Option<&Arc<dyn Fn() + Send + Sync>>,
+    update: SmtcUpdate,
+) {
+    if update_tx.try_send(update).is_ok() {
+        if let Some(wake) = on_update {
+            wake();
+        }
+    }
+}
+
 fn smtc_thread_main(
     stop: Arc<AtomicBool>,
     cmd_rx: mpsc::Receiver<MediaCommand>,
     update_tx: mpsc::SyncSender<SmtcUpdate>,
     origin: Instant,
+    on_update: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     // SAFETY: Initializes COM MTA once on this dedicated worker thread; paired with
-    // `CoUninitialize` before returning.
+    // `CoUninitialize` strictly AFTER all COM/WinRT objects drop inside the inner scope.
     let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
 
-    let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-        .ok()
-        .and_then(|op| wait_async_timeout!(op, &stop, ASYNC_OP_TIMEOUT));
+    {
+        let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
+        let mut next_manager_retry = Instant::now();
+        let mut manager_backoff = Duration::from_millis(500);
 
-    let mut last_track_key: Option<String> = None;
-    let mut last_art: Option<DecodedArtwork> = None;
-    let mut last_non_empty: Option<Instant> = None;
-    let mut sent_empty = true;
+        let mut last_track_key: Option<String> = None;
+        let mut last_art: Option<DecodedArtwork> = None;
+        let mut last_sent_snap: Option<MediaSnapshot> = None;
+        let mut last_non_empty: Option<Instant> = None;
+        let mut sent_empty = true;
 
-    while !stop.load(Ordering::SeqCst) {
-        // Drain pending transport commands first so Play/Pause/Seek stay snappy.
-        while let Ok(cmd) = cmd_rx.try_recv() {
+        while !stop.load(Ordering::SeqCst) {
+            if manager.is_none() && Instant::now() >= next_manager_retry {
+                manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+                    .ok()
+                    .and_then(|op| wait_async_timeout!(op, &stop, ASYNC_OP_TIMEOUT));
+                if manager.is_some() {
+                    manager_backoff = Duration::from_millis(500);
+                } else {
+                    next_manager_retry = Instant::now() + manager_backoff;
+                    manager_backoff = (manager_backoff * 2).min(Duration::from_secs(5));
+                }
+            }
+
+            // Drain pending transport commands first so Play/Pause/Seek stay snappy.
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Some(ref mgr) = manager {
+                    if let Ok(session) = mgr.GetCurrentSession() {
+                        dispatch_smtc_command(&session, cmd, &stop);
+                    }
+                }
+            }
             if stop.load(Ordering::SeqCst) {
                 break;
             }
-            if let Some(ref mgr) = manager {
-                if let Ok(session) = mgr.GetCurrentSession() {
-                    dispatch_smtc_command(&session, cmd, &stop);
+
+            let Some(ref mgr) = manager else {
+                sleep_interruptible(&stop, POLL_INTERVAL_IDLE);
+                continue;
+            };
+
+            let Ok(session) = mgr.GetCurrentSession() else {
+                if !sent_empty && last_non_empty.is_some_and(|t| t.elapsed() >= EMPTY_GRACE) {
+                    last_track_key = None;
+                    last_art = None;
+                    last_sent_snap = None;
+                    sent_empty = true;
+                    send_smtc_update(
+                        &update_tx,
+                        on_update.as_ref(),
+                        SmtcUpdate {
+                            snapshot: None,
+                            artwork: None,
+                        },
+                    );
                 }
-            }
-        }
-        if stop.load(Ordering::SeqCst) {
-            break;
-        }
+                sleep_interruptible(&stop, POLL_INTERVAL_IDLE);
+                continue;
+            };
 
-        let Some(ref mgr) = manager else {
-            sleep_interruptible(&stop, POLL_INTERVAL_IDLE);
-            continue;
-        };
-
-        let Ok(session) = mgr.GetCurrentSession() else {
-            if !sent_empty && last_non_empty.is_some_and(|t| t.elapsed() >= EMPTY_GRACE) {
-                last_track_key = None;
-                last_art = None;
-                sent_empty = true;
-                let _ = update_tx.try_send(SmtcUpdate {
-                    snapshot: None,
-                    artwork: None,
-                });
-            }
-            sleep_interruptible(&stop, POLL_INTERVAL_IDLE);
-            continue;
-        };
-
-        let now_mono = origin.elapsed().as_secs_f64();
-        let (snapshot, new_art) =
-            read_session(&session, now_mono, last_track_key.as_deref(), &stop);
-        if let Some(snap) = snapshot {
-            last_non_empty = Some(Instant::now());
-            sent_empty = false;
-            if let Some(art) = new_art {
-                last_track_key = Some(snap.track_key.clone());
-                last_art = Some(art.clone());
-                let _ = update_tx.try_send(SmtcUpdate {
-                    snapshot: Some(snap),
-                    artwork: Some(art),
-                });
-            } else if last_track_key.as_deref() != Some(snap.track_key.as_str()) {
-                last_track_key = Some(snap.track_key.clone());
-                last_art = None;
-                let _ = update_tx.try_send(SmtcUpdate {
-                    snapshot: Some(snap),
-                    artwork: None,
-                });
+            let now_mono = origin.elapsed().as_secs_f64();
+            let (snapshot, new_art) =
+                read_session(&session, now_mono, last_track_key.as_deref(), &stop);
+            if let Some(snap) = snapshot {
+                last_non_empty = Some(Instant::now());
+                sent_empty = false;
+                if let Some(art) = new_art {
+                    last_track_key = Some(snap.track_key.clone());
+                    last_art = Some(art.clone());
+                    last_sent_snap = Some(snap.clone());
+                    send_smtc_update(
+                        &update_tx,
+                        on_update.as_ref(),
+                        SmtcUpdate {
+                            snapshot: Some(snap),
+                            artwork: Some(art),
+                        },
+                    );
+                } else if last_track_key.as_deref() != Some(snap.track_key.as_str()) {
+                    last_track_key = Some(snap.track_key.clone());
+                    last_art = None;
+                    last_sent_snap = Some(snap.clone());
+                    send_smtc_update(
+                        &update_tx,
+                        on_update.as_ref(),
+                        SmtcUpdate {
+                            snapshot: Some(snap),
+                            artwork: None,
+                        },
+                    );
+                } else {
+                    let mut merged = snap;
+                    if let Some(ref art) = last_art {
+                        merge_cached_artwork(&mut merged, art);
+                    }
+                    let unchanged = last_sent_snap
+                        .as_ref()
+                        .is_some_and(|prev| snapshots_equivalent(prev, &merged));
+                    if !unchanged {
+                        last_sent_snap = Some(merged.clone());
+                        send_smtc_update(
+                            &update_tx,
+                            on_update.as_ref(),
+                            SmtcUpdate {
+                                snapshot: Some(merged),
+                                artwork: None,
+                            },
+                        );
+                    }
+                }
+                sleep_interruptible(&stop, POLL_INTERVAL_ACTIVE);
             } else {
-                let mut merged = snap;
-                if let Some(ref art) = last_art {
-                    merge_cached_artwork(&mut merged, art);
-                }
-                let _ = update_tx.try_send(SmtcUpdate {
-                    snapshot: Some(merged),
-                    artwork: None,
-                });
+                sleep_interruptible(&stop, POLL_INTERVAL_IDLE);
             }
-            sleep_interruptible(&stop, POLL_INTERVAL_ACTIVE);
-        } else {
-            sleep_interruptible(&stop, POLL_INTERVAL_IDLE);
         }
+        // `manager` drops strictly here BEFORE `CoUninitialize()`.
     }
 
     if com_ok {
-        // SAFETY: Pairs with `CoInitializeEx` on this same thread.
+        // SAFETY: Pairs with `CoInitializeEx` on this same thread after COM refs dropped.
         unsafe { CoUninitialize() };
     }
 }

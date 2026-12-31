@@ -1621,7 +1621,8 @@ fn scenarios_2_to_4_live_daemon_hook_opencode_security_and_lyrics() {
         "closed notch exceeded width budget: {total_w} > {max_w}"
     );
 
-    // Expand & switch to Lyrics tab via POST /v1/debug/ui.
+    // Expand & switch to Lyrics tab via POST /v1/debug/ui, then wait for the expand spring
+    // to reveal the clipped Lyrics viewport (S8 clips hit zones to the active silhouette).
     let (code, _) = http_post_json(port, &token, "/v1/debug/ui", &json!("Expand"));
     assert_eq!(code, 200);
     let (code, ui_body) = http_post_json(
@@ -1631,7 +1632,23 @@ fn scenarios_2_to_4_live_daemon_hook_opencode_security_and_lyrics() {
         &json!({ "SwitchTab": "Lyrics" }),
     );
     assert_eq!(code, 200, "SwitchTab(Lyrics) failed: {ui_body}");
-    let ui_snap: Value = serde_json::from_str(&ui_body).expect("parse ui snap");
+    let ui_snap = poll_state_until(
+        port,
+        &token,
+        Duration::from_secs(2),
+        "lyrics.line.* hit zones visible after expand spring",
+        |s| {
+            s["hit_test_summary"]["zones"]
+                .as_array()
+                .is_some_and(|zones| {
+                    zones.iter().any(|z| {
+                        z["label"]
+                            .as_str()
+                            .is_some_and(|l| l.starts_with("lyrics.line."))
+                    })
+                })
+        },
+    );
     assert_eq!(ui_snap["expanded"], json!(true));
     assert_eq!(ui_snap["active_tab"], json!(ActiveTab::Lyrics));
     assert_eq!(
@@ -1645,19 +1662,6 @@ fn scenarios_2_to_4_live_daemon_hook_opencode_security_and_lyrics() {
     assert_eq!(
         ui_snap["expanded_scene_summary"]["mv_badge_text"],
         json!("MV +12.4s")
-    );
-    let has_lyric_hit_zone = ui_snap["hit_test_summary"]["zones"]
-        .as_array()
-        .expect("hit zones")
-        .iter()
-        .any(|z| {
-            z["label"]
-                .as_str()
-                .is_some_and(|l| l.starts_with("lyrics.line."))
-        });
-    assert!(
-        has_lyric_hit_zone,
-        "expected clickable lyrics.line.* hit zones in Lyrics tab"
     );
 
     // Click-to-seek the next lyric line ([01:40.00] = 100.0s studio + 12.4s MV = 112.4s!).
@@ -1872,4 +1876,216 @@ fn scenario_5_portable_mode_zero_localappdata_footprint() {
 
     daemon.kill_and_wait();
     eprintln!("[E2E Scenario 5 PASS] portable.mode isolated ./data/ipc.json and auto-discovered by sibling notchi-hook");
+}
+
+#[test]
+fn scenario_6_design_style_settings_scroll_and_safety_invariants() {
+    let root = TempDir::new("s6-ui-safety");
+    let data_dir = root.path().join("data");
+    let ipc_file = data_dir.join("ipc.json");
+    let ready_file = root.path().join("ready.json");
+    fs::create_dir_all(&data_dir).expect("create data_dir");
+
+    // 1. Corrupt settings.json must be backed up before defaulting (S11).
+    let settings_path = data_dir.join("settings.json");
+    fs::write(&settings_path, b"{corrupt json").expect("write corrupt settings");
+
+    let child = Command::new(NOTCHI_WIN_BIN)
+        .args([
+            "--headless",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--ipc-file",
+            ipc_file.to_str().unwrap(),
+            "--ready-file",
+            ready_file.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn notchi-win headless s6");
+    let mut daemon = ChildGuard::new(child);
+    let disc = wait_for_daemon_ready(&ready_file, &ipc_file);
+    daemon.port_hint = Some(disc.port);
+    let (port, token) = (disc.port, disc.token.clone());
+
+    let corrupt_backups: Vec<_> = fs::read_dir(&data_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("settings.json.corrupt.")
+        })
+        .collect();
+    assert_eq!(
+        corrupt_backups.len(),
+        1,
+        "expected exactly one corrupt settings.json backup"
+    );
+
+    // 2. HTTP smuggling defenses (S14): reject Transfer-Encoding: identity, whitespace before `:`, bad HTTP version.
+    let te_req = format!(
+        "POST /v1/event HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nTransfer-Encoding: identity\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    );
+    assert_eq!(send_raw_http(port, te_req.as_bytes()).0, 400);
+    let ws_req = format!(
+        "GET /v1/health HTTP/1.1\r\nHost : 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    assert_eq!(send_raw_http(port, ws_req.as_bytes()).0, 400);
+    let ver_req = format!(
+        "GET /v1/health HTTP/1.9\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    assert_eq!(send_raw_http(port, ver_req.as_bytes()).0, 400);
+
+    // 3. Toggle DesignStyle Google <-> Anthropic and verify persisted settings.json + hotkey.
+    let (code, body) = http_post_json(
+        port,
+        &token,
+        "/v1/debug/ui",
+        &json!({ "SetDesignStyle": "anthropic" }),
+    );
+    assert_eq!(code, 200, "SetDesignStyle(anthropic) failed: {body}");
+    let persisted: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).expect("read settings.json"))
+            .expect("parse settings.json");
+    assert_eq!(persisted["ui"]["design_style"], json!("anthropic"));
+    assert_eq!(persisted["ui"]["hotkey"], json!("Win+Shift+N"));
+    assert_eq!(persisted["glass_mode"], json!("smoke"));
+
+    let (code, body) = http_post_json(port, &token, "/v1/debug/ui", &json!("ToggleDesignStyle"));
+    assert_eq!(code, 200, "ToggleDesignStyle failed: {body}");
+    let persisted2: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).expect("read settings.json"))
+            .expect("parse settings.json");
+    assert_eq!(persisted2["ui"]["design_style"], json!("google"));
+
+    // 4. Switch to Settings and verify ScrollVertical + balanced scene clips (S8).
+    assert_eq!(
+        http_post_json(port, &token, "/v1/debug/ui", &json!("Expand")).0,
+        200
+    );
+    assert_eq!(
+        http_post_json(
+            port,
+            &token,
+            "/v1/debug/ui",
+            &json!({ "SwitchTab": "Settings" })
+        )
+        .0,
+        200
+    );
+    let (code, scroll_body) = http_post_json(
+        port,
+        &token,
+        "/v1/debug/ui",
+        &json!({ "ScrollVertical": { "delta_dp": 80.0 } }),
+    );
+    assert_eq!(code, 200, "ScrollVertical failed: {scroll_body}");
+    let scroll_snap: Value = serde_json::from_str(&scroll_body).unwrap();
+    assert_eq!(
+        scroll_snap["expanded_scene_summary"]["balanced_clips"],
+        json!(true)
+    );
+
+    // 5. Split UninstallOpenCodePlugin action is accepted cleanly.
+    let (code, oc_body) = http_post_json(
+        port,
+        &token,
+        "/v1/debug/ui",
+        &json!("UninstallOpenCodePlugin"),
+    );
+    assert_eq!(code, 200, "UninstallOpenCodePlugin failed: {oc_body}");
+
+    daemon.kill_and_wait();
+
+    // 6. Legacy upgrade & unknown future design_style tolerant deser check (S11, P1).
+    let mut legacy: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    legacy["ui"].as_object_mut().unwrap().remove("design_style");
+    fs::write(&settings_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let ready2 = root.path().join("ready2.json");
+    let child2 = Command::new(NOTCHI_WIN_BIN)
+        .args([
+            "--headless",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--ipc-file",
+            ipc_file.to_str().unwrap(),
+            "--ready-file",
+            ready2.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn legacy reload");
+    let mut daemon2 = ChildGuard::new(child2);
+    let disc2 = wait_for_daemon_ready(&ready2, &ipc_file);
+    assert_eq!(
+        http_post_json(
+            disc2.port,
+            &disc2.token,
+            "/v1/debug/ui",
+            &json!("ToggleDesignStyle")
+        )
+        .0,
+        200
+    );
+    let upgraded: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    // Missing design_style defaulted to google, so toggling once produces anthropic.
+    assert_eq!(upgraded["ui"]["design_style"], json!("anthropic"));
+    daemon2.kill_and_wait();
+
+    // Unknown future string falls back to google without creating a corrupt backup.
+    let mut future = upgraded.clone();
+    future["ui"]["design_style"] = json!("future_quantum_theme");
+    fs::write(&settings_path, serde_json::to_vec(&future).unwrap()).unwrap();
+    let ready3 = root.path().join("ready3.json");
+    let child3 = Command::new(NOTCHI_WIN_BIN)
+        .args([
+            "--headless",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--ipc-file",
+            ipc_file.to_str().unwrap(),
+            "--ready-file",
+            ready3.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn future theme reload");
+    let mut daemon3 = ChildGuard::new(child3);
+    let disc3 = wait_for_daemon_ready(&ready3, &ipc_file);
+    let backups_after: Vec<_> = fs::read_dir(&data_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("settings.json.corrupt.")
+        })
+        .collect();
+    assert_eq!(
+        backups_after.len(),
+        1,
+        "unknown future design_style must NOT trigger corrupt settings backup"
+    );
+    assert_eq!(
+        http_post_json(
+            disc3.port,
+            &disc3.token,
+            "/v1/debug/ui",
+            &json!("ToggleDesignStyle")
+        )
+        .0,
+        200
+    );
+    let after_future: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    // Fell back to google, so toggling once yields anthropic.
+    assert_eq!(after_future["ui"]["design_style"], json!("anthropic"));
+    daemon3.kill_and_wait();
+    eprintln!("[E2E Scenario 6 PASS] DesignStyle, corrupt backup, legacy/future deser, ScrollVertical, HTTP smuggling invariants");
 }

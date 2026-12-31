@@ -3,10 +3,15 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(windows)]
+use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use notchi_ui::NotchSettings;
 use serde::{Deserialize, Serialize};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Settings schema version written to `settings.json`.
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
@@ -73,14 +78,28 @@ impl AppConfig {
         self.antigravity_enabled || self.opencode_enabled
     }
 
-    /// Loads `settings.json` from `data_dir`, falling back to defaults if absent or invalid.
+    /// Loads `settings.json` from `data_dir`, backing up corrupt files before defaulting.
     #[must_use]
     pub fn load_from_dir(data_dir: &Path) -> Self {
         let path = data_dir.join(SETTINGS_FILENAME);
         let Ok(raw) = fs::read_to_string(&path) else {
             return Self::default();
         };
-        let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let mut cfg: Self = match serde_json::from_str(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let ts = current_epoch_ms();
+                let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let backup = data_dir.join(format!("{SETTINGS_FILENAME}.corrupt.{ts}.{seq}"));
+                let _ = write_atomic_file(&backup, raw.as_bytes());
+                tracing::warn!(
+                    %err,
+                    backup = %backup.display(),
+                    "corrupt settings.json backed up; resetting to defaults"
+                );
+                return Self::default();
+            }
+        };
         // Never allow persisted JSON alone to silently claim consent without remote enabled
         // being explicitly verified; keep remote disabled if consent wasn't granted.
         if !cfg.ui.emotion_config.consent_granted {
@@ -243,7 +262,9 @@ pub fn current_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Atomically writes `bytes` to `path` via a unique temp file in the same directory.
+/// Atomically writes `bytes` to `path` via a unique `create_new` temp file in the same directory.
+/// On Windows, replaces `path` via `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`
+/// without ever deleting `path` first.
 pub fn write_atomic_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
@@ -261,37 +282,89 @@ pub fn write_atomic_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .and_then(|s| s.to_str())
         .unwrap_or("file.tmp");
     let pid = std::process::id();
-    let ts = current_epoch_ms();
-    let tmp_path = parent.join(format!(".{file_name}.{pid}.{ts}.tmp"));
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-    }
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        #[cfg(windows)]
-        {
-            if path.exists() {
-                let _ = fs::remove_file(path);
-                if fs::rename(&tmp_path, path).is_ok() {
-                    return Ok(());
+    let (tmp_path, mut file) = {
+        let mut attempt = 0u32;
+        loop {
+            let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let candidate = parent.join(format!(".{file_name}.{pid}.{nanos}.{seq}.tmp"));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(f) => break (candidate, f),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 16 => {
+                    attempt += 1;
                 }
+                Err(err) => return Err(err),
             }
         }
+    };
+
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file_atomic(&tmp_path, path)
+    })();
+    if write_res.is_err() {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+    }
+    write_res
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let wide_src: Vec<u16> = src
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let wide_dst: Vec<u16> = dst
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+
+    const MAX_ATTEMPTS: usize = 6;
+    let mut delay = Duration::from_millis(10);
+    for attempt in 0..MAX_ATTEMPTS {
+        // SAFETY: Both paths are valid NUL-terminated UTF-16 strings; `MOVEFILE_REPLACE_EXISTING`
+        // atomically replaces `dst` without a delete-before-rename data-loss window.
+        match unsafe { MoveFileExW(PCWSTR(wide_src.as_ptr()), PCWSTR(wide_dst.as_ptr()), flags) } {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt + 1 < MAX_ATTEMPTS => {
+                let code = (err.code().0 as u32) & 0xFFFF;
+                if matches!(code, 5 | 32 | 33) {
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(Duration::from_millis(160));
+                    continue;
+                }
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+            Err(err) => return Err(io::Error::other(format!("MoveFileExW failed: {err}"))),
+        }
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::rename(src, dst)
 }
 
 /// Enforces explicit consent gating on `EmotionRemote` toggles.
@@ -390,5 +463,36 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupt_settings_json_is_backed_up_before_defaulting() {
+        let dir = std::env::temp_dir().join(format!(
+            "notchi-cfg-corrupt-{}-{}",
+            std::process::id(),
+            current_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SETTINGS_FILENAME);
+        fs::write(&path, b"{ not valid json !!!").unwrap();
+
+        let cfg = AppConfig::load_from_dir(&dir);
+        assert_eq!(cfg.glass_mode, GlassMode::Smoke);
+        let backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.json.corrupt.")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            fs::read_to_string(backups[0].path()).unwrap(),
+            "{ not valid json !!!"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

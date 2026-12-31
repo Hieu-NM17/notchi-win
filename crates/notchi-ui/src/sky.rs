@@ -231,6 +231,45 @@ pub fn compute_sky_palette(
     base
 }
 
+/// Computes the sky palette honoring an optional warm dusk/studio anchor for `AutoSolar`
+/// (Anthropic editorial mode). Explicit user modes (`Dawn`, `Daylight`, `Sunset`, `Night`,
+/// `Cycle30m`) remain unchanged.
+pub fn compute_sky_palette_themed(
+    mode: SkyMode,
+    terrain: TerrainKind,
+    local_hour: f32,
+    mono_s: f64,
+    warm_studio: bool,
+) -> SkyPalette {
+    let mut base = compute_sky_palette(mode, terrain, local_hour, mono_s);
+    if !warm_studio || mode != SkyMode::AutoSolar {
+        return base;
+    }
+
+    match base.phase {
+        SkyPhase::Night | SkyPhase::Sunset => {
+            base.top = hex_rgba(0x231F1D);
+            base.horizon = hex_rgba(0x8F5239);
+            base.grass_tint = [0.92, 0.88, 0.72];
+        }
+        SkyPhase::Dawn => {
+            base.top = hex_rgba(0x2E2421);
+            base.horizon = hex_rgba(0xC97D5D);
+            base.grass_tint = [1.00, 0.92, 0.80];
+        }
+        SkyPhase::Daylight => {
+            base.top = hex_rgba(0x3B4A54);
+            base.horizon = hex_rgba(0xC99878);
+            base.grass_tint = [0.96, 0.94, 0.80];
+        }
+    }
+    if terrain == TerrainKind::Grassland {
+        base.ground_base = hex_rgba(0x5E6E47);
+        base.ground_edge = hex_rgba(0x788C5D);
+    }
+    base
+}
+
 /// Swaying grass blade tip offset snapped strictly to whole integer pixels (`dp`).
 ///
 /// Returns `0` when `reduced_motion` is `true`.

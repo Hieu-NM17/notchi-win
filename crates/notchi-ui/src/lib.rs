@@ -12,11 +12,14 @@ pub mod sky;
 pub mod spring;
 pub mod sprites;
 pub mod state_machine;
+pub mod theme;
+pub mod theme_anthropic;
+pub mod theme_google;
 
 pub use app_state::{
-    ActiveTab, AppState, CoexistenceOverride, HostEffect, IntegrationStatus, MonitorChoice,
-    NotchSettings, OpenCodeModeOverride, SettingToggle, UiAction, ALERT_PREEMPT_DURATION_S,
-    CLOSED_NOTCH_HEIGHT_DP,
+    ActiveTab, AppState, CoexistenceOverride, DesignStyle, HostEffect, IntegrationStatus,
+    MonitorChoice, NotchSettings, OpenCodeModeOverride, SettingToggle, UiAction,
+    ALERT_PREEMPT_DURATION_S, CLOSED_NOTCH_HEIGHT_DP,
 };
 pub use emotion::{
     analyze_local_bilingual, validate_emotion_endpoint_url, EmotionCategory, EmotionConsentConfig,
@@ -25,19 +28,20 @@ pub use emotion::{
 };
 pub use layout::{
     closed_notch_max_total_width_dp, compute_closed_notch_layout, layout_lyrics_column_rows,
-    layout_media_artwork, smoothstep, ClosedNotchLayout, ClosedNotchMode, LyricRowPlacement,
-    CLOSED_EARS_TOTAL_DP, CLOSED_MAX_TOTAL_W_DP, COMPACT_MAX_TOTAL_W_DP,
-    COMPACT_SCREEN_THRESHOLD_DP, EQ_WIDTH_DP, RING_CRITICAL_DP, RING_STANDARD_DP,
+    layout_lyrics_column_rows_themed, layout_media_artwork, smoothstep, ClosedNotchLayout,
+    ClosedNotchMode, LyricRowPlacement, CLOSED_EARS_TOTAL_DP, CLOSED_MAX_TOTAL_W_DP,
+    COMPACT_MAX_TOTAL_W_DP, COMPACT_SCREEN_THRESHOLD_DP, EQ_WIDTH_DP, RING_CRITICAL_DP,
+    RING_STANDARD_DP,
 };
 pub use scene_builder::{
     build_scene, build_scene_with_actions, BuiltScene, DeterministicTextMeasurer,
     ANTIGRAVITY_USAGE_LABEL, EXPANDED_HEADER_H_DP,
 };
 pub use sky::{
-    compute_sky_palette, grass_blade_sway_px, layout_grass_blades, layout_mascot_lanes,
-    phase_palette, resolve_sky_phase, GrassBlade, MiniPlacement, ParentLaneInput,
-    ParentLanePlacement, SkyMode, SkyPalette, SkyPhase, TerrainKind, ISLAND_MINI_SIZE_DP,
-    ISLAND_PARENT_SIZE_DP, MAX_ISLAND_PARENTS, MAX_VISIBLE_MINIS_PER_PARENT,
+    compute_sky_palette, compute_sky_palette_themed, grass_blade_sway_px, layout_grass_blades,
+    layout_mascot_lanes, phase_palette, resolve_sky_phase, GrassBlade, MiniPlacement,
+    ParentLaneInput, ParentLanePlacement, SkyMode, SkyPalette, SkyPhase, TerrainKind,
+    ISLAND_MINI_SIZE_DP, ISLAND_PARENT_SIZE_DP, MAX_ISLAND_PARENTS, MAX_VISIBLE_MINIS_PER_PARENT,
 };
 pub use spring::{presets as spring_presets, NotchSprings, Spring, MAX_STEP_DT_S};
 pub use sprites::{
@@ -53,6 +57,9 @@ pub use state_machine::{
     PERMISSION_STALE_S, PROCESS_MISS_LIMIT, READING_MAX_HOLD_S, READING_MIN_HOLD_S, SLEEP_DELAY_S,
     SUBAGENT_SETTLE_GRACE_S, SUBAGENT_STALE_REAP_S, SYNC_DEBOUNCE_S,
 };
+pub use theme::{tokens_for, SwitchStyle, TabIndicatorStyle, ThemeTokens};
+pub use theme_anthropic::ANTHROPIC_TOKENS;
+pub use theme_google::GOOGLE_TOKENS;
 
 /// Crate protocol compatibility marker across sibling dependencies.
 pub fn protocol_version() -> u32 {

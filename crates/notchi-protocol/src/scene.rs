@@ -517,13 +517,17 @@ pub enum TextAlign {
     Right,
 }
 
-/// Logical system-first font family (ADR-007: zero bundled `.ttf` fonts in v1).
+/// Logical system-first font family (ADR-007: zero bundled `.ttf` fonts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FontFamily {
     /// `Segoe UI Variable Text` -> `Segoe UI`.
     #[default]
     UiSans,
+    /// `Segoe UI Variable Display` -> `Segoe UI`.
+    UiSansDisplay,
+    /// `Cambria` (MS Typography `1258 Vietnamese` + lining figures) -> `Palatino Linotype` -> `Georgia`.
+    UiSerif,
     /// `Cascadia Mono` -> `Consolas`.
     UiMono,
 }

@@ -119,9 +119,88 @@ pub enum SettingToggle {
     EmotionLocalHttpLoopback,
 }
 
+/// User-switchable design direction for the opened Notchi overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignStyle {
+    /// Google Material 3 Dark tonal system.
+    #[default]
+    Google,
+    /// Anthropic Warm Ink Editorial system.
+    Anthropic,
+}
+
+impl DesignStyle {
+    /// All supported design directions in display order.
+    pub const ALL: [Self; 2] = [Self::Google, Self::Anthropic];
+
+    /// Compact display label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Google => "Google",
+            Self::Anthropic => "Anthropic",
+        }
+    }
+
+    /// Full descriptive display label for Settings preview cards.
+    pub const fn full_label(self) -> &'static str {
+        match self {
+            Self::Google => "Google Standard",
+            Self::Anthropic => "Anthropic Standard",
+        }
+    }
+
+    /// Returns the opposite design direction for single-click toggling.
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Google => Self::Anthropic,
+            Self::Anthropic => Self::Google,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DesignStyle {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Tolerant deserialization: unknown future strings or null fall back to `Google`
+        // rather than discarding all saved preferences in `settings.json`.
+        struct DesignStyleVisitor;
+
+        impl serde::de::Visitor<'_> for DesignStyleVisitor {
+            type Value = DesignStyle;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a design style string (\"google\" or \"anthropic\") or null")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                if v.eq_ignore_ascii_case("anthropic") {
+                    Ok(DesignStyle::Anthropic)
+                } else {
+                    Ok(DesignStyle::Google)
+                }
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(DesignStyle::Google)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(DesignStyle::Google)
+            }
+        }
+
+        deserializer.deserialize_any(DesignStyleVisitor)
+    }
+}
+
 /// Persistent user preferences for `notchi-win`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NotchSettings {
+    #[serde(default)]
+    pub design_style: DesignStyle,
     pub monitor: MonitorChoice,
     pub closed_lyrics_enabled: bool,
     pub coexistence_mode: CoexistenceOverride,
@@ -152,6 +231,7 @@ pub struct NotchSettings {
 impl Default for NotchSettings {
     fn default() -> Self {
         Self {
+            design_style: DesignStyle::Google,
             monitor: MonitorChoice::Primary,
             closed_lyrics_enabled: true,
             coexistence_mode: CoexistenceOverride::Auto,
@@ -168,7 +248,7 @@ impl Default for NotchSettings {
             sounds_enabled: true,
             muted: false,
             autostart_enabled: false,
-            hotkey: "Ctrl+Alt+N".to_owned(),
+            hotkey: "Win+Shift+N".to_owned(),
             opencode_mode: OpenCodeModeOverride::Auto,
             emotion_config: EmotionConsentConfig::default(),
         }
@@ -230,6 +310,12 @@ pub enum UiAction {
     },
     ResetTrackOffset,
     SetCoexistenceMode(CoexistenceOverride),
+    SetDesignStyle(DesignStyle),
+    ToggleDesignStyle,
+    /// Scrolls the active tab's scrollable viewport (`delta_dp > 0` scrolls down).
+    ScrollVertical {
+        delta_dp: f32,
+    },
     SetSkyMode(SkyMode),
     SetTerrainKind(TerrainKind),
     SetSleepRetirement(SleepRetirement),
@@ -240,6 +326,7 @@ pub enum UiAction {
     InstallAntigravityHooks,
     UninstallAntigravityHooks,
     InstallOpenCodePlugin,
+    UninstallOpenCodePlugin,
     TestHook,
     FocusEmotionKeyInput,
     BlurInput,
@@ -255,6 +342,7 @@ pub enum HostEffect {
     InstallAntigravityHooks,
     UninstallAntigravityHooks,
     InstallOpenCodePlugin(OpenCodeModeOverride),
+    UninstallOpenCodePlugin,
     TestHook,
     PlaySound(&'static str),
     PersistSettings,
@@ -269,6 +357,10 @@ pub enum HostEffect {
 pub const ALERT_PREEMPT_DURATION_S: f64 = 4.0;
 /// Closed notch height (`dp`) preserving Vietnamese stacked-diacritic headroom.
 pub const CLOSED_NOTCH_HEIGHT_DP: f32 = 34.0;
+/// Total laid-out height (`dp`) of the Settings tab scrollable column.
+pub const SETTINGS_TOTAL_CONTENT_H_DP: f32 = 520.0;
+/// Viewport height (`dp`) of the expanded `420 dp` body below header + bottom margin (`420 - 40 - 8`).
+pub const SETTINGS_VIEWPORT_H_DP: f32 = 372.0;
 
 /// Central headless UI state shared across event ingestion, action dispatch, and scene building.
 #[derive(Clone, Debug)]
@@ -673,6 +765,53 @@ impl AppState {
                 self.settings.coexistence_mode = mode;
                 self.host_effects.push(HostEffect::PersistSettings);
             }
+            UiAction::SetDesignStyle(style) => {
+                self.settings.design_style = style;
+                self.host_effects.push(HostEffect::PersistSettings);
+            }
+            UiAction::ToggleDesignStyle => {
+                self.settings.design_style = self.settings.design_style.toggled();
+                self.host_effects.push(HostEffect::PersistSettings);
+            }
+            UiAction::ScrollVertical { delta_dp } => {
+                if !self.expanded || !delta_dp.is_finite() {
+                    return;
+                }
+                match self.active_tab {
+                    ActiveTab::Notchi => {
+                        let max_feed = self.sm.active_session().map_or(0.0, |rec| {
+                            let mut used = 112.0_f32 + 8.0 + 30.0; // island + gap + session row
+                            if self.sm.sorted_surfaced_keys().len() >= 2 {
+                                used += 30.0;
+                            }
+                            if rec.derived_state == notchi_protocol::NotchiState::WaitingPermission
+                            {
+                                used += 46.0;
+                            } else if rec.long_wait_hint {
+                                used += 32.0;
+                            }
+                            // Expanded Notchi content_h = 420 - 40 - 8 = 372; footer + gap = 30.
+                            let feed_h = (SETTINGS_VIEWPORT_H_DP - used - 30.0).max(40.0);
+                            let rows = rec.activity.len().min(12) as f32;
+                            (rows * 24.0 + 12.0 - feed_h).max(0.0)
+                        });
+                        self.feed_scroll_dp = (self.feed_scroll_dp + delta_dp).clamp(0.0, max_feed);
+                    }
+                    ActiveTab::Lyrics => {
+                        // Lyrics col_rect.h = 340 - 40 - 8 - 12 = 280 dp.
+                        let max_lyrics = (self.lyrics_lines.len() as f32 * 24.0 - 280.0).max(0.0);
+                        self.lyrics_plain_scroll_dp =
+                            (self.lyrics_plain_scroll_dp + delta_dp).clamp(0.0, max_lyrics);
+                    }
+                    ActiveTab::Settings => {
+                        let max_settings =
+                            (SETTINGS_TOTAL_CONTENT_H_DP - SETTINGS_VIEWPORT_H_DP).max(0.0);
+                        self.settings_scroll_dp =
+                            (self.settings_scroll_dp + delta_dp).clamp(0.0, max_settings);
+                    }
+                    ActiveTab::Usage => {}
+                }
+            }
             UiAction::SetSkyMode(mode) => {
                 self.settings.sky_mode = mode;
                 self.host_effects.push(HostEffect::PersistSettings);
@@ -711,6 +850,9 @@ impl AppState {
                 self.host_effects.push(HostEffect::InstallOpenCodePlugin(
                     self.settings.opencode_mode,
                 ));
+            }
+            UiAction::UninstallOpenCodePlugin => {
+                self.host_effects.push(HostEffect::UninstallOpenCodePlugin);
             }
             UiAction::TestHook => {
                 self.host_effects.push(HostEffect::TestHook);

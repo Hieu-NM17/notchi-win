@@ -24,9 +24,7 @@ use crate::opencode::plugin_templates::{
     effective_api_version, plugin_template_for_version, OPENCODE_PLUGIN_FILENAME,
 };
 use crate::opencode::storage::OpenCodeDbSource;
-use crate::util::{
-    resolve_home_dir_from, resolve_notchi_data_dir_from, sha256_file_hex, sha256_hex, write_atomic,
-};
+use crate::util::{resolve_home_dir_from, resolve_notchi_data_dir_from, sha256_hex, write_atomic};
 
 /// Errors produced by OpenCode plugin installation, upgrade, or removal.
 #[derive(Debug)]
@@ -235,36 +233,134 @@ pub fn detect_opencode_api_version(
     OpenCodeApiVersion::V2
 }
 
+/// Resolves the `opencode` executable strictly from absolute `PATH` directories,
+/// skipping empty, relative, or `.` entries to prevent CWD binary planting.
+fn resolve_opencode_in_path() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let dirs = std::env::split_paths(&path_var);
+    resolve_executable_in_dirs("opencode", dirs, cfg!(windows))
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn resolve_executable_in_dirs<I>(name: &str, dirs: I, is_windows: bool) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    let win_exts: Vec<String> = if is_windows {
+        let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT".to_owned());
+        let mut exts: Vec<String> = raw
+            .split(';')
+            .map(str::trim)
+            .filter(|e| e.starts_with('.') && e.len() > 1)
+            .map(|e| e.to_ascii_lowercase())
+            .collect();
+        for fallback in [".exe", ".cmd", ".bat"] {
+            if !exts.iter().any(|e| e == fallback) {
+                exts.push(fallback.to_owned());
+            }
+        }
+        exts
+    } else {
+        Vec::new()
+    };
+
+    for dir in dirs {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        if is_windows {
+            for ext in &win_exts {
+                let candidate = dir.join(format!("{name}{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        } else {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn run_opencode_version_probe(timeout: Duration) -> Option<OpenCodeApiVersion> {
-    let mut child = Command::new("opencode")
-        .arg("--version")
+    let exe_path = resolve_opencode_in_path()?;
+    let mut cmd = Command::new(exe_path);
+    cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+
+    // Drain stdout concurrently on a bounded reader thread to avoid pipe-buffer deadlocks.
+    const MAX_PROBE_STDOUT: usize = 64 * 1024;
+    let reader = std::thread::Builder::new()
+        .name("notchi-oc-probe".to_owned())
+        .spawn(move || {
+            use std::io::Read as _;
+            let mut buf = Vec::with_capacity(256);
+            let mut tmp = [0u8; 1024];
+            loop {
+                match stdout_pipe.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let rem = MAX_PROBE_STDOUT.saturating_sub(buf.len());
+                        if rem > 0 {
+                            buf.extend_from_slice(&tmp[..n.min(rem)]);
+                        }
+                    }
+                }
+            }
+            buf
+        })
         .ok()?;
 
     let start = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let output = child.wait_with_output().ok()?;
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                return parse_opencode_version_output(&stdout);
-            }
+            Ok(Some(st)) => break Some(st),
             Ok(None) if start.elapsed() < timeout => {
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(20));
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                break None;
             }
         }
+    }?;
+    if !status.success() {
+        return None;
     }
+    let join_deadline = Instant::now() + Duration::from_millis(250);
+    while !reader.is_finished() && Instant::now() < join_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !reader.is_finished() {
+        return None;
+    }
+    let raw = reader.join().ok()?;
+    let stdout = String::from_utf8_lossy(&raw);
+    parse_opencode_version_output(&stdout)
 }
 
 /// Renders the OpenCode plugin template for `api_version`, optionally baking in
@@ -339,7 +435,8 @@ pub fn install_opencode_plugin_with_ipc(
         }
 
         let actual_sha = sha256_hex(&existing_bytes);
-        let is_managed = is_known_managed_hash(&actual_sha, existing_meta.as_ref());
+        let is_managed =
+            is_known_managed_plugin_bytes(&existing_bytes, &actual_sha, existing_meta.as_ref());
         if !force && !is_managed {
             return Err(OpenCodeInstallError::UserModifiedFile {
                 path: paths.plugin_path.clone(),
@@ -388,8 +485,11 @@ pub fn uninstall_opencode_plugin(
         });
     }
 
-    let actual_sha = sha256_file_hex(&paths.plugin_path)?;
-    if !force && !is_known_managed_hash(&actual_sha, existing_meta.as_ref()) {
+    let existing_bytes = fs::read(&paths.plugin_path)?;
+    let actual_sha = sha256_hex(&existing_bytes);
+    if !force
+        && !is_known_managed_plugin_bytes(&existing_bytes, &actual_sha, existing_meta.as_ref())
+    {
         return Err(OpenCodeInstallError::UserModifiedFile {
             path: paths.plugin_path.clone(),
             expected_sha256: existing_meta.map(|m| m.sha256),
@@ -417,16 +517,53 @@ fn cleanup_legacy_singular_plugin(legacy_path: &Path, metadata_path: &Path, forc
         return false;
     }
     let meta = load_plugin_metadata(metadata_path).ok().flatten();
-    let Ok(actual_sha) = sha256_file_hex(legacy_path) else {
+    let Ok(existing_bytes) = fs::read(legacy_path) else {
         return false;
     };
-    if force || is_known_managed_hash(&actual_sha, meta.as_ref()) {
+    let actual_sha = sha256_hex(&existing_bytes);
+    if force || is_known_managed_plugin_bytes(&existing_bytes, &actual_sha, meta.as_ref()) {
         return fs::remove_file(legacy_path).is_ok();
     }
     false
 }
 
-fn is_known_managed_hash(actual_sha: &str, meta: Option<&InstalledPluginMetadata>) -> bool {
+fn normalize_custom_ipc_line(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    const PREFIX: &str = "const CUSTOM_IPC_DISCOVERY = ";
+    let mut found = false;
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive('\n') {
+        let (line, eol) = if let Some(s) = chunk.strip_suffix("\r\n") {
+            (s, "\r\n")
+        } else if let Some(s) = chunk.strip_suffix('\n') {
+            (s, "\n")
+        } else {
+            (chunk, "")
+        };
+        if !found {
+            if let Some(rest) = line.strip_prefix(PREFIX) {
+                if let Some(val) = rest.strip_suffix(';') {
+                    // Only normalize a pure JSON string literal so user edits are never masked.
+                    if serde_json::from_str::<String>(val).is_ok() {
+                        out.push_str(PREFIX);
+                        out.push_str("null;");
+                        out.push_str(eol);
+                        found = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(chunk);
+    }
+    found.then_some(out)
+}
+
+fn is_known_managed_plugin_bytes(
+    bytes: &[u8],
+    actual_sha: &str,
+    meta: Option<&InstalledPluginMetadata>,
+) -> bool {
     if let Some(m) = meta {
         if m.sha256 == actual_sha {
             return true;
@@ -434,7 +571,14 @@ fn is_known_managed_hash(actual_sha: &str, meta: Option<&InstalledPluginMetadata
     }
     let v1_sha = sha256_hex(plugin_template_for_version(OpenCodeApiVersion::V1).as_bytes());
     let v2_sha = sha256_hex(plugin_template_for_version(OpenCodeApiVersion::V2).as_bytes());
-    actual_sha == v1_sha || actual_sha == v2_sha
+    if actual_sha == v1_sha || actual_sha == v2_sha {
+        return true;
+    }
+    if let Some(normalized) = normalize_custom_ipc_line(bytes) {
+        let norm_sha = sha256_hex(normalized.as_bytes());
+        return norm_sha == v1_sha || norm_sha == v2_sha;
+    }
+    false
 }
 
 /// Persists `InstalledPluginMetadata` atomically.
@@ -469,4 +613,39 @@ pub fn legacy_appdata_warning(paths: &OpenCodePaths) -> Option<PathBuf> {
         .as_ref()
         .filter(|p| p.exists())
         .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_lookup_skips_relative_and_cwd_entries() {
+        let relative = vec![PathBuf::from("."), PathBuf::from("./bin"), PathBuf::new()];
+        assert!(resolve_executable_in_dirs("opencode", relative, false).is_none());
+        assert!(resolve_executable_in_dirs("opencode", vec![PathBuf::from(".")], true).is_none());
+    }
+
+    #[test]
+    fn managed_plugin_recognizes_portable_custom_ipc_without_metadata() {
+        let custom = Path::new("/tmp/portable/data/ipc.json");
+        let rendered = render_plugin_template(OpenCodeApiVersion::V2, Some(custom));
+        let sha = sha256_hex(rendered.as_bytes());
+        assert!(is_known_managed_plugin_bytes(
+            rendered.as_bytes(),
+            &sha,
+            None
+        ));
+
+        let tampered = rendered.replace(
+            "const CUSTOM_IPC_DISCOVERY = \"/tmp/portable/data/ipc.json\";",
+            "const CUSTOM_IPC_DISCOVERY = \"/tmp/x\"; console.log(1);",
+        );
+        let tampered_sha = sha256_hex(tampered.as_bytes());
+        assert!(!is_known_managed_plugin_bytes(
+            tampered.as_bytes(),
+            &tampered_sha,
+            None
+        ));
+    }
 }

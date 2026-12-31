@@ -148,6 +148,7 @@ mod imp {
     use std::ptr;
     use std::slice;
 
+    use super::to_sqlite_ro_uri;
     use notchi_agents::{RawDbMessage, StorageError};
     use windows::core::{s, w};
     use windows::Win32::Foundation::{FreeLibrary, HMODULE};
@@ -157,6 +158,7 @@ mod imp {
 
     const SQLITE_OK: c_int = 0;
     const SQLITE_ROW: c_int = 100;
+    const SQLITE_DONE: c_int = 101;
     const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
     const SQLITE_OPEN_URI: c_int = 0x0000_0040;
     const BUSY_TIMEOUT_MS: c_int = 200;
@@ -356,9 +358,14 @@ mod imp {
                 )));
             }
             // SAFETY: `guard.db` is a valid open SQLite handle.
-            let _ = unsafe { (self.busy_timeout)(guard.db, BUSY_TIMEOUT_MS) };
+            let bt_rc = unsafe { (self.busy_timeout)(guard.db, BUSY_TIMEOUT_MS) };
+            if bt_rc != SQLITE_OK {
+                return Err(StorageError::QueryFailed(format!(
+                    "sqlite3_busy_timeout failed rc={bt_rc}"
+                )));
+            }
             // Enforce read-only query mode defensively in addition to SQLITE_OPEN_READONLY.
-            let _ = self.exec_noop(guard.db, "PRAGMA query_only = ON;");
+            self.exec_noop(guard.db, "PRAGMA query_only = ON;")?;
             Ok(guard)
         }
 
@@ -376,7 +383,12 @@ mod imp {
             }
             let guard = StmtGuard { api: self, stmt };
             // SAFETY: `guard.stmt` is valid and finalized on Drop.
-            let _ = unsafe { (self.step)(guard.stmt) };
+            let step_rc = unsafe { (self.step)(guard.stmt) };
+            if step_rc != SQLITE_DONE && step_rc != SQLITE_ROW {
+                return Err(StorageError::QueryFailed(format!(
+                    "sqlite3_step failed for '{sql}' rc={step_rc}"
+                )));
+            }
             Ok(())
         }
 
@@ -445,8 +457,13 @@ mod imp {
             loop {
                 // SAFETY: `guard.stmt` is valid and owned by this scope.
                 let step_rc = unsafe { (self.step)(guard.stmt) };
-                if step_rc != SQLITE_ROW {
+                if step_rc == SQLITE_DONE {
                     break;
+                }
+                if step_rc != SQLITE_ROW {
+                    return Err(StorageError::QueryFailed(format!(
+                        "sqlite3_step failed rc={step_rc}"
+                    )));
                 }
                 let id = self.read_text_col(guard.stmt, 0).unwrap_or_default();
                 let session_id = self.read_text_col(guard.stmt, 1);
@@ -485,27 +502,48 @@ mod imp {
             Some(String::from_utf8_lossy(bytes).into_owned())
         }
     }
+}
 
-    fn to_sqlite_ro_uri(path: &Path) -> String {
-        let raw = path.to_string_lossy().replace('\\', "/");
-        let mut encoded = String::with_capacity(raw.len() + 24);
-        encoded.push_str("file:///");
-        for b in raw.trim_start_matches('/').bytes() {
-            match b {
-                b'%' => encoded.push_str("%25"),
-                b'?' => encoded.push_str("%3F"),
-                b'#' => encoded.push_str("%23"),
-                b' ' => encoded.push_str("%20"),
-                0x21..=0x7E => encoded.push(b as char),
-                _ => {
-                    use std::fmt::Write as _;
-                    let _ = write!(encoded, "%{b:02X}");
-                }
+#[cfg(any(windows, test))]
+fn percent_encode_uri_path(input: &str, out: &mut String) {
+    for b in input.bytes() {
+        match b {
+            b'%' => out.push_str("%25"),
+            b'?' => out.push_str("%3F"),
+            b'#' => out.push_str("%23"),
+            b' ' => out.push_str("%20"),
+            0x21..=0x7E => out.push(b as char),
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{b:02X}");
             }
         }
-        encoded.push_str("?mode=ro");
-        encoded
     }
+}
+
+#[cfg(any(windows, test))]
+fn to_sqlite_ro_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 24);
+    // Normalize Windows extended-length prefixes (`\\?\`, `\\?\UNC\`) and UNC shares (`\\host\share`).
+    if let Some(rest) = raw
+        .strip_prefix("//?/UNC/")
+        .or_else(|| raw.strip_prefix("//?/unc/"))
+    {
+        encoded.push_str("file://");
+        percent_encode_uri_path(rest.trim_start_matches('/'), &mut encoded);
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        encoded.push_str("file:///");
+        percent_encode_uri_path(rest.trim_start_matches('/'), &mut encoded);
+    } else if let Some(rest) = raw.strip_prefix("//") {
+        encoded.push_str("file://");
+        percent_encode_uri_path(rest.trim_start_matches('/'), &mut encoded);
+    } else {
+        encoded.push_str("file:///");
+        percent_encode_uri_path(raw.trim_start_matches('/'), &mut encoded);
+    }
+    encoded.push_str("?mode=ro");
+    encoded
 }
 
 #[cfg(test)]
@@ -524,5 +562,29 @@ mod tests {
             assert!(db.read_v1_messages(0).is_err());
         }
         assert_eq!(db.db_path(), Path::new("/nonexistent/opencode.db"));
+    }
+
+    #[test]
+    fn sqlite_ro_uri_normalizes_extended_and_unc_paths() {
+        assert_eq!(
+            to_sqlite_ro_uri(Path::new(r"C:\Users\Me\my db#1%.sqlite")),
+            "file:///C:/Users/Me/my%20db%231%25.sqlite?mode=ro"
+        );
+        assert_eq!(
+            to_sqlite_ro_uri(Path::new(r"\\?\C:\Users\Me\opencode.db")),
+            "file:///C:/Users/Me/opencode.db?mode=ro"
+        );
+        assert_eq!(
+            to_sqlite_ro_uri(Path::new(r"\\?\UNC\server\share\opencode.db")),
+            "file://server/share/opencode.db?mode=ro"
+        );
+        assert_eq!(
+            to_sqlite_ro_uri(Path::new(r"\\server\share\dir\opencode.db")),
+            "file://server/share/dir/opencode.db?mode=ro"
+        );
+        assert_eq!(
+            to_sqlite_ro_uri(Path::new("/tmp/opencode.db")),
+            "file:///tmp/opencode.db?mode=ro"
+        );
     }
 }

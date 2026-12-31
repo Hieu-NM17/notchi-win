@@ -152,6 +152,8 @@ fn sibling_temp_path(target: &Path) -> PathBuf {
 }
 
 /// Renames `src` over `dst` with bounded retries for transient sharing violations on Windows.
+///
+/// Never removes `dst` prior to renaming so a crash or AV lock cannot leave `dst` missing.
 fn rename_with_busy_retry(src: &Path, dst: &Path) -> io::Result<()> {
     const MAX_ATTEMPTS: usize = 6;
     let mut delay = Duration::from_millis(10);
@@ -159,12 +161,6 @@ fn rename_with_busy_retry(src: &Path, dst: &Path) -> io::Result<()> {
         match fs::rename(src, dst) {
             Ok(()) => return Ok(()),
             Err(err) if attempt + 1 < MAX_ATTEMPTS && is_transient_busy_error(&err) => {
-                #[cfg(windows)]
-                {
-                    if dst.exists() {
-                        let _ = fs::remove_file(dst);
-                    }
-                }
                 thread::sleep(delay);
                 delay = (delay * 2).min(Duration::from_millis(160));
             }

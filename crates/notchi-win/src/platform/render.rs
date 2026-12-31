@@ -58,14 +58,14 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GdiFlush,
     SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER,
     DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_WORDBREAK,
-    FF_DONTCARE, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    FF_DONTCARE, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows_core::{s, HRESULT};
 
@@ -80,12 +80,282 @@ const MAX_GPU_STRIKES: u8 = 3;
 const GPU_IDLE_PARK_AFTER: Duration = Duration::from_secs(30);
 /// Maximum cached DirectWrite text layouts.
 const MAX_TEXT_CACHE: usize = 128;
+/// Maximum cached GDI `HFONT` handles for Software DIB text rendering.
+const MAX_SW_FONT_CACHE: usize = 64;
 
 type DCompCreateDeviceFn = unsafe extern "system" fn(
     dxgi_device: *mut c_void,
     iid: *const windows_core::GUID,
     dcomp_device: *mut *mut c_void,
 ) -> HRESULT;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SansDisplayFont {
+    SegoeUiVariableDisplay,
+    SegoeUi,
+}
+
+impl SansDisplayFont {
+    const fn as_pcwstr(self) -> PCWSTR {
+        match self {
+            Self::SegoeUiVariableDisplay => w!("Segoe UI Variable Display"),
+            Self::SegoeUi => w!("Segoe UI"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SerifFont {
+    Cambria,
+    PalatinoLinotype,
+    Georgia,
+}
+
+impl SerifFont {
+    const fn as_pcwstr(self) -> PCWSTR {
+        match self {
+            Self::Cambria => w!("Cambria"),
+            Self::PalatinoLinotype => w!("Palatino Linotype"),
+            Self::Georgia => w!("Georgia"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResolvedFonts {
+    sans_display: SansDisplayFont,
+    serif: SerifFont,
+}
+
+impl Default for ResolvedFonts {
+    fn default() -> Self {
+        Self {
+            sans_display: SansDisplayFont::SegoeUi,
+            serif: SerifFont::Cambria,
+        }
+    }
+}
+
+impl ResolvedFonts {
+    fn probe(dwrite: &IDWriteFactory) -> Self {
+        let mut collection = None;
+        // SAFETY: Queries the system font collection once at renderer init.
+        if unsafe { dwrite.GetSystemFontCollection(&mut collection, false) }.is_err() {
+            return Self::default();
+        }
+        let Some(coll) = collection else {
+            return Self::default();
+        };
+        let has_family = |name: PCWSTR| -> bool {
+            let mut idx: u32 = 0;
+            let mut exists = windows::core::BOOL(0);
+            // SAFETY: Valid system font collection and static NUL-terminated UTF-16 name.
+            unsafe { coll.FindFamilyName(name, &mut idx, &mut exists) }.is_ok() && exists.as_bool()
+        };
+        let sans_display = if has_family(w!("Segoe UI Variable Display")) {
+            SansDisplayFont::SegoeUiVariableDisplay
+        } else {
+            SansDisplayFont::SegoeUi
+        };
+        let serif = if has_family(w!("Cambria")) {
+            SerifFont::Cambria
+        } else if has_family(w!("Palatino Linotype")) {
+            SerifFont::PalatinoLinotype
+        } else {
+            SerifFont::Georgia
+        };
+        Self {
+            sans_display,
+            serif,
+        }
+    }
+
+    const fn family_pcwstr(self, family: FontFamily) -> PCWSTR {
+        match family {
+            FontFamily::UiSans => w!("Segoe UI"),
+            FontFamily::UiSansDisplay => self.sans_display.as_pcwstr(),
+            FontFamily::UiSerif => self.serif.as_pcwstr(),
+            FontFamily::UiMono => w!("Cascadia Mono"),
+        }
+    }
+}
+
+#[derive(Hash, Eq, PartialEq, Clone, Copy)]
+struct SwFontKey {
+    family: FontFamily,
+    font_h_px: i32,
+    weight: i32,
+}
+
+/// Reusable GDI memory DC, scratch DIBSection, and `HFONT` cache for Software DIB text rendering.
+struct SwTextCache {
+    mem_dc: HDC,
+    hbmp: HBITMAP,
+    prev_bmp: HGDIOBJ,
+    bits_ptr: *mut c_void,
+    dib_w: i32,
+    dib_h: i32,
+    fonts: HashMap<SwFontKey, HFONT>,
+}
+
+impl Default for SwTextCache {
+    fn default() -> Self {
+        Self {
+            mem_dc: HDC::default(),
+            hbmp: HBITMAP::default(),
+            prev_bmp: HGDIOBJ::default(),
+            bits_ptr: ptr::null_mut(),
+            dib_w: 0,
+            dib_h: 0,
+            fonts: HashMap::new(),
+        }
+    }
+}
+
+impl SwTextCache {
+    fn ensure_surface(&mut self, req_w: i32, req_h: i32) -> bool {
+        if self.mem_dc.is_invalid() || self.mem_dc.0.is_null() {
+            // SAFETY: Allocates one reusable memory DC released in `Drop`.
+            let dc = unsafe { CreateCompatibleDC(None) };
+            if dc.is_invalid() {
+                return false;
+            }
+            self.mem_dc = dc;
+        }
+        if !self.bits_ptr.is_null() && self.dib_w >= req_w && self.dib_h >= req_h {
+            return true;
+        }
+        self.release_dib();
+        let new_w = req_w.max(self.dib_w).max(64);
+        let new_h = req_h.max(self.dib_h).max(32);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>()).unwrap_or(40),
+                biWidth: new_w,
+                biHeight: -new_h, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits_ptr: *mut c_void = ptr::null_mut();
+        // SAFETY: Creates reusable top-down 32-bit DIB section owned until resize or `Drop`.
+        let Ok(hbmp) = (unsafe {
+            CreateDIBSection(
+                Some(self.mem_dc),
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits_ptr,
+                None,
+                0,
+            )
+        }) else {
+            return false;
+        };
+        if bits_ptr.is_null() {
+            // SAFETY: Releases empty bitmap handle immediately.
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            }
+            return false;
+        }
+        // SAFETY: Selects reusable DIB into `self.mem_dc` and saves prior stock object.
+        self.prev_bmp = unsafe { SelectObject(self.mem_dc, HGDIOBJ(hbmp.0)) };
+        self.hbmp = hbmp;
+        self.bits_ptr = bits_ptr;
+        self.dib_w = new_w;
+        self.dib_h = new_h;
+        true
+    }
+
+    fn get_or_create_font(
+        &mut self,
+        family: FontFamily,
+        font_h_px: i32,
+        weight: i32,
+        resolved: ResolvedFonts,
+    ) -> Option<HFONT> {
+        let key = SwFontKey {
+            family,
+            font_h_px,
+            weight,
+        };
+        if let Some(&existing) = self.fonts.get(&key) {
+            return Some(existing);
+        }
+        if self.fonts.len() >= MAX_SW_FONT_CACHE {
+            self.release_fonts();
+        }
+        // SAFETY: Creates cached GDI font deleted in `release_fonts` / `Drop`.
+        let hfont = unsafe {
+            CreateFontW(
+                font_h_px,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                resolved.family_pcwstr(family),
+            )
+        };
+        if hfont.is_invalid() {
+            return None;
+        }
+        self.fonts.insert(key, hfont);
+        Some(hfont)
+    }
+
+    fn release_dib(&mut self) {
+        if !self.hbmp.is_invalid() && !self.hbmp.0.is_null() {
+            // SAFETY: Restores prior stock bitmap before deleting DIB handle.
+            unsafe {
+                if !self.mem_dc.is_invalid() && !self.prev_bmp.0.is_null() {
+                    let _ = SelectObject(self.mem_dc, self.prev_bmp);
+                }
+                let _ = DeleteObject(HGDIOBJ(self.hbmp.0));
+            }
+            self.hbmp = HBITMAP::default();
+            self.prev_bmp = HGDIOBJ::default();
+            self.bits_ptr = ptr::null_mut();
+            self.dib_w = 0;
+            self.dib_h = 0;
+        }
+    }
+
+    fn release_fonts(&mut self) {
+        for (_, hf) in self.fonts.drain() {
+            if !hf.is_invalid() && !hf.0.is_null() {
+                // SAFETY: Font handle is not selected into `mem_dc` between `DrawTextW` calls.
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(hf.0));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SwTextCache {
+    fn drop(&mut self) {
+        self.release_fonts();
+        self.release_dib();
+        if !self.mem_dc.is_invalid() && !self.mem_dc.0.is_null() {
+            // SAFETY: Releases reusable memory DC created by `CreateCompatibleDC`.
+            unsafe {
+                let _ = DeleteDC(self.mem_dc);
+            }
+            self.mem_dc = HDC::default();
+        }
+    }
+}
 
 /// Active rendering backend state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +383,8 @@ struct TextCacheKey {
     size_tenths: u32,
     weight: u16,
     max_w_tenths: u32,
+    line_height_tenths: u32,
+    ellipsis: bool,
     align: TextAlign,
 }
 
@@ -124,6 +396,7 @@ struct GpuTarget {
     _dcomp_module: DCompModule,
     d2d_target_bitmap: ID2D1Bitmap1,
     d2d_ctx: ID2D1DeviceContext,
+    hl_brush: Option<ID2D1SolidColorBrush>,
     swap_chain: IDXGISwapChain1,
     _d3d_device: ID3D11Device,
     sprite_cache: HashMap<SpriteCacheKey, ID2D1Bitmap1>,
@@ -153,11 +426,13 @@ pub struct OverlayRenderer {
     visual_hwnd: HWND,
     d2d_factory: Option<ID2D1Factory1>,
     dwrite_factory: Option<IDWriteFactory>,
+    resolved_fonts: ResolvedFonts,
     gpu: Option<GpuTarget>,
     gpu_strikes: u8,
     software_latched: bool,
     last_active: Instant,
     text_cache: HashMap<TextCacheKey, CachedTextLayout>,
+    sw_text_cache: SwTextCache,
     decoded_images: HashMap<String, DecodedArtwork>,
     sw_buffer: Vec<u32>,
     last_glass: Option<(GlassMode, bool)>,
@@ -175,16 +450,22 @@ impl OverlayRenderer {
         // SAFETY: Shared DirectWrite factory creation.
         let dwrite_factory: Option<IDWriteFactory> =
             unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok() };
+        let resolved_fonts = dwrite_factory
+            .as_ref()
+            .map(ResolvedFonts::probe)
+            .unwrap_or_default();
 
         Self {
             visual_hwnd,
             d2d_factory,
             dwrite_factory,
+            resolved_fonts,
             gpu: None,
             gpu_strikes: 0,
             software_latched: false,
             last_active: Instant::now(),
             text_cache: HashMap::new(),
+            sw_text_cache: SwTextCache::default(),
             decoded_images: HashMap::new(),
             sw_buffer: vec![0u32; (canvas_w_px.max(1) as usize) * (canvas_h_px.max(1) as usize)],
             last_glass: None,
@@ -192,6 +473,13 @@ impl OverlayRenderer {
             canvas_h_px: canvas_h_px.max(1),
             dpi_scale: dpi_scale.max(1.0),
         }
+    }
+
+    fn drop_gpu(&mut self) {
+        self.gpu = None;
+        // Clear cached DirectWrite layouts immediately so zero `ID2D1SolidColorBrush` drawing
+        // effects survive past the `ID2D1DeviceContext` that created them (S10).
+        self.text_cache.clear();
     }
 
     /// Updates target pixel size and DPI (recreates GPU target on next active frame if resized).
@@ -205,7 +493,7 @@ impl OverlayRenderer {
             self.canvas_w_px = w;
             self.canvas_h_px = h;
             self.dpi_scale = dpi_scale.max(1.0);
-            self.gpu = None;
+            self.drop_gpu();
             self.sw_buffer.resize((w as usize) * (h as usize), 0);
         }
     }
@@ -279,8 +567,7 @@ impl OverlayRenderer {
     /// Phase 2 of idle GPU park (ADR-001): releases GPU swap chain/device after the parked
     /// Software DIB frame has been uploaded onto `island`.
     pub fn finish_park_gpu(&mut self) {
-        self.gpu = None;
-        self.text_cache.clear();
+        self.drop_gpu();
     }
 
     /// Applies opt-in expanded-only DWM Acrylic (default `Smoke` clears Acrylic).
@@ -305,7 +592,7 @@ impl OverlayRenderer {
                     return RenderOutcome::GpuPresented;
                 }
                 Err(hr) => {
-                    self.gpu = None;
+                    self.drop_gpu();
                     self.gpu_strikes = self.gpu_strikes.saturating_add(1);
                     if hr == D2DERR_RECREATE_TARGET {
                         tracing::warn!(strikes = self.gpu_strikes, "D2DERR_RECREATE_TARGET");
@@ -337,6 +624,7 @@ impl OverlayRenderer {
         };
         let scale = self.dpi_scale;
         let dwrite = self.dwrite_factory.clone();
+        let resolved_fonts = self.resolved_fonts;
 
         // Populate any missing decoded images into D2D bitmaps before BeginDraw.
         for (key, art) in &self.decoded_images {
@@ -382,7 +670,9 @@ impl OverlayRenderer {
                     d2d_factory,
                     &gpu.d2d_ctx,
                     &brush,
+                    &mut gpu.hl_brush,
                     dwrite.as_ref(),
+                    resolved_fonts,
                     &mut self.text_cache,
                     &mut gpu.sprite_cache,
                     &gpu.image_cache,
@@ -396,6 +686,7 @@ impl OverlayRenderer {
                 match kind {
                     ClipKind::AxisAligned => gpu.d2d_ctx.PopAxisAlignedClip(),
                     ClipKind::Layer => gpu.d2d_ctx.PopLayer(),
+                    ClipKind::Skipped => {}
                 }
             }
 
@@ -421,6 +712,7 @@ impl OverlayRenderer {
         }
         self.sw_buffer.fill(0);
         let scale = self.dpi_scale;
+        let resolved_fonts = self.resolved_fonts;
         let mut clip_stack: Vec<ClipShape> = Vec::new();
 
         for prim in &scene.primitives {
@@ -514,7 +806,16 @@ impl OverlayRenderer {
                     }
                 }
                 ScenePrimitive::TextRun(run) => {
-                    sw_draw_text_gdi(&mut self.sw_buffer, w, h, scale, run, &clip_stack);
+                    sw_draw_text_gdi(
+                        &mut self.sw_text_cache,
+                        resolved_fonts,
+                        &mut self.sw_buffer,
+                        w,
+                        h,
+                        scale,
+                        run,
+                        &clip_stack,
+                    );
                 }
                 ScenePrimitive::ClipPush(shape) => {
                     clip_stack.push(*shape);
@@ -525,6 +826,13 @@ impl OverlayRenderer {
             }
         }
         clip_stack.clear();
+    }
+}
+
+const fn min_line_height_mult(font_family: FontFamily) -> f32 {
+    match font_family {
+        FontFamily::UiSerif => 1.32,
+        FontFamily::UiSans | FontFamily::UiSansDisplay | FontFamily::UiMono => 1.25,
     }
 }
 
@@ -540,11 +848,12 @@ impl TextMeasurer for OverlayRenderer {
         if let Some(ref dwrite) = self.dwrite_factory {
             if let Some(layout) = create_text_layout(
                 dwrite,
+                self.resolved_fonts,
                 text,
                 font_family,
                 font_size_dp,
                 font_weight,
-                1.2,
+                min_line_height_mult(font_family),
                 10_000.0,
                 100.0,
                 TextAlign::Left,
@@ -557,7 +866,13 @@ impl TextMeasurer for OverlayRenderer {
                 }
             }
         }
-        text.chars().count() as f32 * font_size_dp * 0.56
+        let approx = match font_family {
+            FontFamily::UiSerif => 0.54,
+            FontFamily::UiMono => 0.60,
+            FontFamily::UiSansDisplay => 0.57,
+            FontFamily::UiSans => 0.56,
+        };
+        text.chars().count() as f32 * font_size_dp * approx
     }
 
     fn measure_word_ranges(
@@ -572,11 +887,12 @@ impl TextMeasurer for OverlayRenderer {
         if let Some(ref dwrite) = self.dwrite_factory {
             if let Some(layout) = create_text_layout(
                 dwrite,
+                self.resolved_fonts,
                 text,
                 font_family,
                 font_size_dp,
                 font_weight,
-                1.2,
+                min_line_height_mult(font_family),
                 10_000.0,
                 100.0,
                 TextAlign::Left,
@@ -609,11 +925,17 @@ impl TextMeasurer for OverlayRenderer {
                 return out;
             }
         }
+        let approx = match font_family {
+            FontFamily::UiSerif => 0.54,
+            FontFamily::UiMono => 0.60,
+            FontFamily::UiSansDisplay => 0.57,
+            FontFamily::UiSans => 0.56,
+        };
         ranges_u16
             .iter()
             .map(|s| {
-                let x = s.start as f32 * font_size_dp * 0.56;
-                let w = s.len as f32 * font_size_dp * 0.56;
+                let x = s.start as f32 * font_size_dp * approx;
+                let w = s.len as f32 * font_size_dp * approx;
                 (x, w)
             })
             .collect()
@@ -623,6 +945,8 @@ impl TextMeasurer for OverlayRenderer {
 enum ClipKind {
     AxisAligned,
     Layer,
+    /// Placeholder pushed on failed `ClipPush` so the matching `ClipPop` never pops an enclosing clip.
+    Skipped,
 }
 
 fn create_gpu_target(
@@ -798,6 +1122,7 @@ fn create_gpu_target(
         _dcomp_module: dcomp_mod,
         d2d_target_bitmap,
         d2d_ctx,
+        hl_brush: None,
         swap_chain,
         _d3d_device: d3d_device,
         sprite_cache: HashMap::new(),
@@ -815,7 +1140,9 @@ unsafe fn draw_primitive_d2d(
     factory: &ID2D1Factory1,
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
+    hl_brush_slot: &mut Option<ID2D1SolidColorBrush>,
     dwrite: Option<&IDWriteFactory>,
+    resolved_fonts: ResolvedFonts,
     text_cache: &mut HashMap<TextCacheKey, CachedTextLayout>,
     sprite_cache: &mut HashMap<SpriteCacheKey, ID2D1Bitmap1>,
     image_cache: &HashMap<String, ID2D1Bitmap1>,
@@ -933,7 +1260,15 @@ unsafe fn draw_primitive_d2d(
             }
             ScenePrimitive::TextRun(run) => {
                 if let Some(dw) = dwrite {
-                    draw_text_d2d(ctx, brush, dw, text_cache, run);
+                    draw_text_d2d(
+                        ctx,
+                        brush,
+                        hl_brush_slot,
+                        dw,
+                        resolved_fonts,
+                        text_cache,
+                        run,
+                    );
                 }
             }
             ScenePrimitive::ClipPush(shape) => match shape {
@@ -951,7 +1286,11 @@ unsafe fn draw_primitive_d2d(
                         if let Ok(layer) = ctx.CreateLayer(None) {
                             push_geometry_layer(ctx, &layer, &geom);
                             clip_stack.push(ClipKind::Layer);
+                        } else {
+                            clip_stack.push(ClipKind::Skipped);
                         }
+                    } else {
+                        clip_stack.push(ClipKind::Skipped);
                     }
                 }
                 ClipShape::Silhouette(sil) => {
@@ -959,7 +1298,11 @@ unsafe fn draw_primitive_d2d(
                         if let Ok(layer) = ctx.CreateLayer(None) {
                             push_geometry_layer(ctx, &layer, &geom);
                             clip_stack.push(ClipKind::Layer);
+                        } else {
+                            clip_stack.push(ClipKind::Skipped);
                         }
+                    } else {
+                        clip_stack.push(ClipKind::Skipped);
                     }
                 }
             },
@@ -968,6 +1311,7 @@ unsafe fn draw_primitive_d2d(
                     match kind {
                         ClipKind::AxisAligned => ctx.PopAxisAlignedClip(),
                         ClipKind::Layer => ctx.PopLayer(),
+                        ClipKind::Skipped => {}
                     }
                 }
             }
@@ -1167,7 +1511,9 @@ unsafe fn draw_image_d2d(
 unsafe fn draw_text_d2d(
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
+    hl_brush_slot: &mut Option<ID2D1SolidColorBrush>,
     dwrite: &IDWriteFactory,
+    resolved_fonts: ResolvedFonts,
     cache: &mut HashMap<TextCacheKey, CachedTextLayout>,
     run: &TextRun,
 ) {
@@ -1184,11 +1530,14 @@ unsafe fn draw_text_d2d(
         size_tenths: (run.font_size_dp * 10.0).round() as u32,
         weight: run.font_weight,
         max_w_tenths: (run.rect.w.max(1.0) * 10.0).round() as u32,
+        line_height_tenths: (run.line_height_mult.max(1.0) * 10.0).round() as u32,
+        ellipsis: run.ellipsis,
         align: run.align,
     };
     if !cache.contains_key(&key) {
         if let Some(layout) = create_text_layout(
             dwrite,
+            resolved_fonts,
             &run.text,
             run.font_family,
             run.font_size_dp,
@@ -1208,6 +1557,8 @@ unsafe fn draw_text_d2d(
                     size_tenths: (run.font_size_dp * 10.0).round() as u32,
                     weight: run.font_weight,
                     max_w_tenths: (run.rect.w.max(1.0) * 10.0).round() as u32,
+                    line_height_tenths: (run.line_height_mult.max(1.0) * 10.0).round() as u32,
+                    ellipsis: run.ellipsis,
                     align: run.align,
                 },
                 CachedTextLayout {
@@ -1238,22 +1589,28 @@ unsafe fn draw_text_d2d(
         entry.has_highlight = false;
     }
 
-    // Apply UTF-16 karaoke highlight range via DirectWrite `SetDrawingEffect`.
+    // Apply UTF-16 karaoke highlight range via reused per-device `hl_brush` (S10).
     if let (Some(span), Some(hl_color)) = (run.highlight_span_utf16, run.highlight_color) {
         if span.len > 0 {
-            // SAFETY: Valid active D2D device context creating a temporary highlight brush.
-            if let Ok(hl_brush) =
-                unsafe { ctx.CreateSolidColorBrush(&to_d2d_color(hl_color), None) }
-            {
+            if hl_brush_slot.is_none() {
+                // SAFETY: Valid active D2D device context creating one reusable highlight brush.
+                if let Ok(created) =
+                    unsafe { ctx.CreateSolidColorBrush(&to_d2d_color(hl_color), None) }
+                {
+                    *hl_brush_slot = Some(created);
+                }
+            }
+            if let Some(ref hl_brush) = hl_brush_slot {
                 let sweep_len =
                     ((span.len as f32) * run.highlight_progress.clamp(0.0, 1.0)).round() as u32;
                 let range = DWRITE_TEXT_RANGE {
                     startPosition: span.start,
                     length: sweep_len.max(1).min(span.len),
                 };
-                // SAFETY: Valid D2D brush passed as drawing effect on valid layout range.
+                // SAFETY: Updates color on device-scoped brush and applies it to valid range.
                 unsafe {
-                    if entry.layout.SetDrawingEffect(&hl_brush, range).is_ok() {
+                    hl_brush.SetColor(&to_d2d_color(hl_color));
+                    if entry.layout.SetDrawingEffect(hl_brush, range).is_ok() {
                         entry.has_highlight = true;
                     }
                 }
@@ -1280,6 +1637,7 @@ unsafe fn draw_text_d2d(
 #[allow(clippy::too_many_arguments)]
 fn create_text_layout(
     dwrite: &IDWriteFactory,
+    resolved_fonts: ResolvedFonts,
     text: &str,
     font_family: FontFamily,
     font_size_dp: f32,
@@ -1290,10 +1648,7 @@ fn create_text_layout(
     align: TextAlign,
     ellipsis: bool,
 ) -> Option<IDWriteTextLayout> {
-    let family: PCWSTR = match font_family {
-        FontFamily::UiSans => w!("Segoe UI"),
-        FontFamily::UiMono => w!("Cascadia Mono"),
-    };
+    let family = resolved_fonts.family_pcwstr(font_family);
     // SAFETY: Creates DirectWrite text format with system-first fonts (zero bundled .ttf).
     let format: IDWriteTextFormat = unsafe {
         dwrite
@@ -1323,11 +1678,17 @@ fn create_text_layout(
         } else {
             DWRITE_WORD_WRAPPING_WRAP
         });
-        let line_h = font_size_dp.max(8.0) * line_height_mult.max(1.2);
+        let eff_mult = line_height_mult.max(min_line_height_mult(font_family));
+        let line_h = font_size_dp.max(8.0) * eff_mult;
+        let baseline_factor = if matches!(font_family, FontFamily::UiSerif) {
+            1.04
+        } else {
+            0.96
+        };
         let _ = format.SetLineSpacing(
             DWRITE_LINE_SPACING_METHOD_UNIFORM,
             line_h,
-            font_size_dp * 0.96,
+            font_size_dp.max(8.0) * baseline_factor,
         );
     }
 
@@ -2156,9 +2517,12 @@ fn sw_blit_image(
     }
 }
 
-/// Renders UTF-16 text into a grayscale alpha-masked top-down DIB via GDI `DrawTextW`
-/// and composites onto `buf` so parked/software fallback frames remain legible.
+/// Renders UTF-16 text using a cached memory DC, scratch DIBSection, and cached `HFONT`
+/// handles (S13), then composites onto `buf` so parked/software frames remain legible.
+#[allow(clippy::too_many_arguments)]
 fn sw_draw_text_gdi(
+    cache: &mut SwTextCache,
+    resolved_fonts: ResolvedFonts,
     buf: &mut [u32],
     w: usize,
     h: usize,
@@ -2175,12 +2539,13 @@ fn sw_draw_text_gdi(
     let dy0 = (run.rect.y * scale).round() as isize;
     let scroll_px = (run.scroll_offset_x_dp * scale).round() as i32;
 
-    let family: PCWSTR = match run.font_family {
-        FontFamily::UiSans => w!("Segoe UI"),
-        FontFamily::UiMono => w!("Cascadia Mono"),
-    };
+    if !cache.ensure_surface(dw, dh) {
+        return;
+    }
     let font_h = -((run.font_size_dp * scale).round().max(8.0) as i32);
     let weight = i32::from(run.font_weight.clamp(100, 950));
+    let hfont = cache.get_or_create_font(run.font_family, font_h, weight, resolved_fonts);
+
     let mut wide: Vec<u16> = run.text.encode_utf16().collect();
     let mut flags = DT_TOP | DT_NOPREFIX;
     flags |= match run.align {
@@ -2196,82 +2561,45 @@ fn sw_draw_text_gdi(
         flags |= DT_WORDBREAK;
     }
 
-    // SAFETY: Creates a scoped memory DC, top-down 32-bit DIB, and grayscale GDI font;
-    // selects and restores prior GDI objects and releases all handles before returning.
+    let stride = cache.dib_w as usize;
+    let dw_u = dw as usize;
+    let dh_u = dh as usize;
+
+    // SAFETY: Reuses validated `cache.mem_dc` and top-down DIBSection of size `(dib_w, dib_h)`
+    // with `dib_w >= dw && dib_h >= dh`. Clears only the active `[0..dh, 0..dw]` region.
     unsafe {
-        let mem_dc = CreateCompatibleDC(None);
-        if mem_dc.is_invalid() {
-            return;
-        }
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>()).unwrap_or(40),
-                biWidth: dw,
-                biHeight: -dh, // top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits_ptr: *mut c_void = ptr::null_mut();
-        let Ok(hbmp) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
-        else {
-            let _ = DeleteDC(mem_dc);
-            return;
-        };
-        if bits_ptr.is_null() {
-            let _ = DeleteObject(HGDIOBJ(hbmp.0));
-            let _ = DeleteDC(mem_dc);
-            return;
+        let total = stride.saturating_mul(cache.dib_h as usize);
+        let dib_slice = std::slice::from_raw_parts_mut(cache.bits_ptr.cast::<u32>(), total);
+        for py in 0..dh_u {
+            let row = py * stride;
+            dib_slice[row..row + dw_u].fill(0);
         }
 
-        let prev_bmp = SelectObject(mem_dc, HGDIOBJ(hbmp.0));
-        let hfont = CreateFontW(
-            font_h,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            ANTIALIASED_QUALITY,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            family,
+        let prev_font = hfont.map(|hf| SelectObject(cache.mem_dc, HGDIOBJ(hf.0)));
+        let _ = SetBkMode(cache.mem_dc, TRANSPARENT);
+        let _ = SetTextColor(
+            cache.mem_dc,
+            windows::Win32::Foundation::COLORREF(0x00FF_FFFF),
         );
-        let prev_font = if !hfont.is_invalid() {
-            Some(SelectObject(mem_dc, HGDIOBJ(hfont.0)))
-        } else {
-            None
-        };
-
-        let _ = SetBkMode(mem_dc, TRANSPARENT);
-        let _ = SetTextColor(mem_dc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
         let mut rc = windows::Win32::Foundation::RECT {
             left: -scroll_px,
             top: 0,
             right: dw,
             bottom: dh,
         };
-        let _ = DrawTextW(mem_dc, &mut wide, &mut rc, flags);
+        let _ = DrawTextW(cache.mem_dc, &mut wide, &mut rc, flags);
+        let _ = GdiFlush();
 
-        let count = (dw as usize).saturating_mul(dh as usize);
-        let pixels = std::slice::from_raw_parts(bits_ptr.cast::<u32>(), count);
-        for py in 0..(dh as usize) {
+        for py in 0..dh_u {
             let ty = dy0 + py as isize;
             if ty < 0 || ty >= h as isize {
                 continue;
             }
             let py_dip = (ty as f32 + 0.5) / scale;
-            let src_row = py * (dw as usize);
+            let src_row = py * stride;
             let dst_row = (ty as usize) * w;
-            for px in 0..(dw as usize) {
-                let p = pixels[src_row + px];
+            for px in 0..dw_u {
+                let p = dib_slice[src_row + px];
                 let cov = ((p >> 16) & 0xFF).max((p >> 8) & 0xFF).max(p & 0xFF);
                 if cov == 0 {
                     continue;
@@ -2295,14 +2623,8 @@ fn sw_draw_text_gdi(
         }
 
         if let Some(pf) = prev_font {
-            let _ = SelectObject(mem_dc, pf);
+            let _ = SelectObject(cache.mem_dc, pf);
         }
-        if !hfont.is_invalid() {
-            let _ = DeleteObject(HGDIOBJ(hfont.0));
-        }
-        let _ = SelectObject(mem_dc, prev_bmp);
-        let _ = DeleteObject(HGDIOBJ(hbmp.0));
-        let _ = DeleteDC(mem_dc);
     }
 }
 
@@ -2325,29 +2647,48 @@ struct WindowCompositionAttribData {
 type SetWindowCompositionAttributeFn =
     unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> windows_core::BOOL;
 
-fn apply_dwm_acrylic(hwnd: HWND, enable: bool) {
-    // SAFETY: Loads `user32.dll` strictly from System32; gracefully no-ops if export absent.
-    unsafe {
-        let Ok(user32) = LoadLibraryExW(w!("user32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
-        else {
-            return;
-        };
-        if let Some(proc_ptr) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) {
-            let set_fn: SetWindowCompositionAttributeFn = std::mem::transmute(proc_ptr);
-            let mut policy = AccentPolicy {
-                // 4 = ACCENT_ENABLE_ACRYLICBLURBEHIND, 0 = ACCENT_DISABLED
-                accent_state: if enable { 4 } else { 0 },
-                accent_flags: 2,
-                gradient_color: if enable { 0xCC12_0C0A } else { 0 },
-                animation_id: 0,
+fn cached_set_window_composition_attribute() -> Option<SetWindowCompositionAttributeFn> {
+    use std::sync::OnceLock;
+    static PROC_ADDR: OnceLock<usize> = OnceLock::new();
+    let addr = *PROC_ADDR.get_or_init(|| {
+        // SAFETY: `user32.dll` is permanently loaded in every Win32 GUI process; resolve once.
+        unsafe {
+            let module = GetModuleHandleW(w!("user32.dll"))
+                .or_else(|_| LoadLibraryExW(w!("user32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32));
+            let Ok(hmod) = module else {
+                return 0;
             };
-            let mut data = WindowCompositionAttribData {
-                attrib: 19, // WCA_ACCENT_POLICY
-                pv_data: (&mut policy as *mut AccentPolicy).cast::<c_void>(),
-                cb_data: std::mem::size_of::<AccentPolicy>(),
-            };
-            let _ = set_fn(hwnd, &mut data);
+            GetProcAddress(hmod, s!("SetWindowCompositionAttribute"))
+                .map(|p| p as usize)
+                .unwrap_or(0)
         }
-        let _ = FreeLibrary(user32);
+    });
+    if addr == 0 {
+        return None;
+    }
+    // SAFETY: Non-zero address came from `GetProcAddress("SetWindowCompositionAttribute")`
+    // on permanently-loaded `user32.dll` matching Microsoft's ABI signature.
+    Some(unsafe { std::mem::transmute::<usize, SetWindowCompositionAttributeFn>(addr) })
+}
+
+fn apply_dwm_acrylic(hwnd: HWND, enable: bool) {
+    let Some(set_fn) = cached_set_window_composition_attribute() else {
+        return;
+    };
+    let mut policy = AccentPolicy {
+        // 4 = ACCENT_ENABLE_ACRYLICBLURBEHIND, 0 = ACCENT_DISABLED
+        accent_state: if enable { 4 } else { 0 },
+        accent_flags: 2,
+        gradient_color: if enable { 0xCC12_0C0A } else { 0 },
+        animation_id: 0,
+    };
+    let mut data = WindowCompositionAttribData {
+        attrib: 19, // WCA_ACCENT_POLICY
+        pv_data: (&mut policy as *mut AccentPolicy).cast::<c_void>(),
+        cb_data: std::mem::size_of::<AccentPolicy>(),
+    };
+    // SAFETY: Valid HWND and stack-pinned `WindowCompositionAttribData` / `AccentPolicy`.
+    unsafe {
+        let _ = set_fn(hwnd, &mut data);
     }
 }

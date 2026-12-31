@@ -147,7 +147,7 @@ fn parse_headless(args: &[String], cli_portable: bool) -> Result<HeadlessOptions
 
 fn run_install_cmd(args: &[String], cli_portable: bool) -> i32 {
     let (eff_data_dir, portable) = resolve_effective_data_dir(cli_portable);
-    let mut hook_exe = if portable {
+    let mut hook_exe: Option<PathBuf> = if portable {
         resolve_or_extract_hook_exe(&eff_data_dir)
     } else {
         default_hook_exe_path()
@@ -170,7 +170,7 @@ fn run_install_cmd(args: &[String], cli_portable: bool) -> i32 {
     while i < args.len() {
         let parsed = match args[i].as_str() {
             "--hook-exe" => next_value(args, &mut i, "--hook-exe").map(|v| {
-                hook_exe = PathBuf::from(v);
+                hook_exe = Some(PathBuf::from(v));
                 hook_exe_explicit = true;
             }),
             "--home" => next_value(args, &mut i, "--home").map(|v| home = Some(PathBuf::from(v))),
@@ -235,6 +235,12 @@ fn run_install_cmd(args: &[String], cli_portable: bool) -> i32 {
             hook_exe = resolve_or_extract_hook_exe(dir);
         }
     }
+    let Some(hook_exe) = hook_exe else {
+        eprintln!(
+            "install-hooks failed: could not locate sibling notchi-hook executable; pass --hook-exe FILE"
+        );
+        return 1;
+    };
     let custom_ipc = if portable {
         data_dir
             .as_ref()
@@ -373,7 +379,7 @@ fn run_doctor_cmd(args: &[String], cli_portable: bool) -> i32 {
 
 fn run_test_hook_cmd(args: &[String], cli_portable: bool) -> i32 {
     let (eff_data_dir, portable) = resolve_effective_data_dir(cli_portable);
-    let mut hook_exe = if portable {
+    let mut hook_exe: Option<PathBuf> = if portable {
         resolve_or_extract_hook_exe(&eff_data_dir)
     } else {
         default_hook_exe_path()
@@ -387,25 +393,31 @@ fn run_test_hook_cmd(args: &[String], cli_portable: bool) -> i32 {
 
     let mut i = 0;
     while i < args.len() {
-        let parsed = match args[i].as_str() {
-            "--hook-exe" => {
-                next_value(args, &mut i, "--hook-exe").map(|v| hook_exe = PathBuf::from(v))
-            }
-            "--ipc-file" => {
-                next_value(args, &mut i, "--ipc-file").map(|v| ipc_file = Some(PathBuf::from(v)))
-            }
-            "--stop" => {
-                is_stop = true;
-                Ok(())
-            }
-            other => Err(format!("unexpected flag '{other}'")),
-        };
+        let parsed =
+            match args[i].as_str() {
+                "--hook-exe" => next_value(args, &mut i, "--hook-exe")
+                    .map(|v| hook_exe = Some(PathBuf::from(v))),
+                "--ipc-file" => next_value(args, &mut i, "--ipc-file")
+                    .map(|v| ipc_file = Some(PathBuf::from(v))),
+                "--stop" => {
+                    is_stop = true;
+                    Ok(())
+                }
+                other => Err(format!("unexpected flag '{other}'")),
+            };
         if let Err(err) = parsed {
             eprintln!("test-hook error: {err}");
             return 2;
         }
         i += 1;
     }
+
+    let Some(hook_exe) = hook_exe else {
+        eprintln!(
+            "test-hook failed: could not locate sibling notchi-hook executable; pass --hook-exe FILE"
+        );
+        return 1;
+    };
 
     match run_test_hook(&hook_exe, ipc_file.as_deref(), is_stop) {
         Ok(report) => {

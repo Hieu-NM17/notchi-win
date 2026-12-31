@@ -310,14 +310,40 @@ pub fn layout_lyrics_column_rows(
     col_y: f32,
     col_h: f32,
 ) -> Vec<LyricRowPlacement> {
+    layout_lyrics_column_rows_themed(
+        heights,
+        active_index,
+        line_progress,
+        col_y,
+        col_h,
+        19.2,
+        0.60,
+        0.55,
+    )
+}
+
+/// Computes vertically centered dynamic lyric row positions with theme-driven minimum row height
+/// (e.g., `21.6 dp` for `16 dp` `Cambria` `vi-VN` diacritics) and WCAG-compliant inactive alphas.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_lyrics_column_rows_themed(
+    heights: &[f32],
+    active_index: usize,
+    line_progress: f32,
+    col_y: f32,
+    col_h: f32,
+    min_row_h_dp: f32,
+    alpha_near: f32,
+    alpha_far: f32,
+) -> Vec<LyricRowPlacement> {
     if heights.is_empty() {
         return Vec::new();
     }
     let gap = 5.0_f32;
+    let floor_h = min_row_h_dp.max(19.2);
     let mut centers = Vec::with_capacity(heights.len());
     let mut cursor = 0.0_f32;
     for (i, &h) in heights.iter().enumerate() {
-        let clamped_h = h.max(19.2);
+        let clamped_h = h.max(floor_h);
         if i == 0 {
             centers.push(clamped_h * 0.5);
             cursor = clamped_h;
@@ -339,16 +365,16 @@ pub fn layout_lyrics_column_rows(
 
     let mut out = Vec::with_capacity(heights.len());
     for (i, &h) in heights.iter().enumerate() {
-        let clamped_h = h.max(19.2);
+        let clamped_h = h.max(floor_h);
         let y = mid_y + (centers[i] - anchor) - clamped_h * 0.5;
         let dist = i.abs_diff(safe_active);
         let is_active = i == safe_active;
         let alpha = if is_active {
             1.0
         } else if dist == 1 {
-            0.42
+            alpha_near.clamp(0.0, 1.0)
         } else {
-            0.28
+            alpha_far.clamp(0.0, 1.0)
         };
         out.push(LyricRowPlacement {
             line_index: i,

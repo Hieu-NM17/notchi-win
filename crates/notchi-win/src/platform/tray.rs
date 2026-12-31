@@ -3,9 +3,10 @@
 
 use std::mem::size_of;
 
+use notchi_ui::DesignStyle;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -32,7 +33,10 @@ pub const HOTKEY_TOGGLE_ID: i32 = 1;
 pub enum TrayCommand {
     ToggleShow,
     ToggleLyrics,
+    StyleGoogle,
+    StyleAnthropic,
     InstallHooks,
+    UninstallHooks,
     TestHook,
     ToggleAutostart,
     Quit,
@@ -40,10 +44,13 @@ pub enum TrayCommand {
 
 const CMD_TOGGLE_SHOW: usize = 1001;
 const CMD_TOGGLE_LYRICS: usize = 1002;
-const CMD_INSTALL_HOOKS: usize = 1003;
-const CMD_TEST_HOOK: usize = 1004;
-const CMD_TOGGLE_AUTOSTART: usize = 1005;
-const CMD_QUIT: usize = 1006;
+const CMD_STYLE_GOOGLE: usize = 1003;
+const CMD_STYLE_ANTHROPIC: usize = 1004;
+const CMD_INSTALL_HOOKS: usize = 1005;
+const CMD_UNINSTALL_HOOKS: usize = 1006;
+const CMD_TEST_HOOK: usize = 1007;
+const CMD_TOGGLE_AUTOSTART: usize = 1008;
+const CMD_QUIT: usize = 1009;
 
 /// Manages the tray icon and global hotkey registered against the hidden helper window.
 pub struct TrayAndHotkey {
@@ -110,6 +117,7 @@ impl TrayAndHotkey {
         overlay_visible: bool,
         lyrics_enabled: bool,
         autostart_enabled: bool,
+        current_style: DesignStyle,
     ) -> Option<TrayCommand> {
         // SAFETY: Menu creation, appending static UTF-16 labels, tracking, and destruction
         // are all paired cleanly inside this function.
@@ -131,7 +139,28 @@ impl TrayAndHotkey {
                 };
             let _ = AppendMenuW(menu, lyrics_flags, CMD_TOGGLE_LYRICS, w!("Live Lyrics"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let google_flags = MF_STRING
+                | if current_style == DesignStyle::Google {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+            let anthropic_flags = MF_STRING
+                | if current_style == DesignStyle::Anthropic {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+            let _ = AppendMenuW(menu, google_flags, CMD_STYLE_GOOGLE, w!("Style: Google"));
+            let _ = AppendMenuW(
+                menu,
+                anthropic_flags,
+                CMD_STYLE_ANTHROPIC,
+                w!("Style: Anthropic"),
+            );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_INSTALL_HOOKS, w!("Install Hooks"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_UNINSTALL_HOOKS, w!("Uninstall Hooks"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_TEST_HOOK, w!("Test Hook"));
             let auto_flags = MF_STRING
                 | if autostart_enabled {
@@ -167,7 +196,10 @@ impl TrayAndHotkey {
             match picked.0 as usize {
                 CMD_TOGGLE_SHOW => Some(TrayCommand::ToggleShow),
                 CMD_TOGGLE_LYRICS => Some(TrayCommand::ToggleLyrics),
+                CMD_STYLE_GOOGLE => Some(TrayCommand::StyleGoogle),
+                CMD_STYLE_ANTHROPIC => Some(TrayCommand::StyleAnthropic),
                 CMD_INSTALL_HOOKS => Some(TrayCommand::InstallHooks),
+                CMD_UNINSTALL_HOOKS => Some(TrayCommand::UninstallHooks),
                 CMD_TEST_HOOK => Some(TrayCommand::TestHook),
                 CMD_TOGGLE_AUTOSTART => Some(TrayCommand::ToggleAutostart),
                 CMD_QUIT => Some(TrayCommand::Quit),
@@ -179,6 +211,9 @@ impl TrayAndHotkey {
 
 impl Drop for TrayAndHotkey {
     fn drop(&mut self) {
+        // Stop any active in-memory chime asynchronously without blocking the UI thread (S2).
+        // SAFETY: Passing `None` with `SND_ASYNC` halts `PlaySoundW` without stalling shutdown.
+        let _ = unsafe { PlaySoundW(None, None, SND_ASYNC) };
         if self.hotkey_registered {
             // SAFETY: Unregisters hotkey owned by `helper_hwnd`.
             let _ = unsafe { UnregisterHotKey(Some(self.helper_hwnd), HOTKEY_TOGGLE_ID) };
@@ -290,29 +325,27 @@ fn heal_startup_approved(approved_key: PCWSTR, value_name: PCWSTR) {
     }
 }
 
-/// Synthesizes a compact in-memory 16-bit mono PCM WAV chime and plays it asynchronously.
+/// Plays a pre-synthesized immutable in-memory 16-bit mono PCM WAV chime asynchronously.
+///
+/// Storing all 3 chimes inside an immutable `'static` `OnceLock<[Vec<u8>; 3]>` guarantees
+/// `winmm.dll` never reads a mutated or freed buffer under `SND_MEMORY | SND_ASYNC` (S2).
 pub fn play_chime(kind: &str) {
-    let (freq_a, freq_b, dur_ms) = match kind {
-        "permission" => (660.0_f32, 880.0_f32, 160u32),
-        "question" => (523.25_f32, 659.25_f32, 140u32),
-        _ => (587.33_f32, 880.0_f32, 180u32),
+    use std::sync::OnceLock;
+    static WAV_BANK: OnceLock<[Vec<u8>; 3]> = OnceLock::new();
+    let bank = WAV_BANK.get_or_init(|| {
+        [
+            build_two_tone_wav(587.33_f32, 880.0_f32, 180u32), // default / done
+            build_two_tone_wav(660.0_f32, 880.0_f32, 160u32),  // permission
+            build_two_tone_wav(523.25_f32, 659.25_f32, 140u32), // question
+        ]
+    });
+    let idx = match kind {
+        "permission" => 1,
+        "question" => 2,
+        _ => 0,
     };
-    let wav = build_two_tone_wav(freq_a, freq_b, dur_ms);
-    // Leak? Never! PlaySoundW with SND_ASYNC reads the buffer after return, so we keep one
-    // static-lifetime swapped buffer via Mutex instead of leaking unbounded allocations.
-    use std::sync::{Mutex, OnceLock};
-    static LAST_WAV: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
-    let store = LAST_WAV.get_or_init(|| Mutex::new(Vec::new()));
-    let Ok(mut guard) = store.lock() else {
-        return;
-    };
-    // Stop any previous async playback synchronously before replacing the backing buffer.
-    // SAFETY: Passing `None` with `SND_SYNC` stops active `PlaySoundW` playback safely.
-    let _ = unsafe { PlaySoundW(None, None, SND_SYNC) };
-    *guard = wav;
-    let ptr = guard.as_ptr().cast::<u16>();
-    // SAFETY: `guard` stays alive while playback runs until the next chime stops playback
-    // prior to mutating `guard`.
+    let ptr = bank[idx].as_ptr().cast::<u16>();
+    // SAFETY: `bank[idx]` has immutable `'static` lifetime and is never mutated or dropped.
     let _ = unsafe { PlaySoundW(PCWSTR(ptr), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
 }
 

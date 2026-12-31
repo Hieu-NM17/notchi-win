@@ -16,14 +16,15 @@ use notchi_protocol::{
 };
 
 use crate::app_state::{
-    ActiveTab, AppState, OpenCodeModeOverride, SettingToggle, UiAction, CLOSED_NOTCH_HEIGHT_DP,
+    ActiveTab, AppState, DesignStyle, OpenCodeModeOverride, SettingToggle, UiAction,
+    CLOSED_NOTCH_HEIGHT_DP,
 };
 use crate::layout::{
-    compute_closed_notch_layout, layout_lyrics_column_rows, layout_media_artwork, ClosedNotchMode,
-    EQ_WIDTH_DP,
+    compute_closed_notch_layout, layout_lyrics_column_rows_themed, layout_media_artwork,
+    ClosedNotchMode, EQ_WIDTH_DP,
 };
 use crate::sky::{
-    compute_sky_palette, layout_grass_blades, layout_mascot_lanes, ParentLaneInput, SkyMode,
+    compute_sky_palette_themed, layout_grass_blades, layout_mascot_lanes, ParentLaneInput, SkyMode,
     TerrainKind,
 };
 use crate::sprites::{
@@ -31,6 +32,7 @@ use crate::sprites::{
     HUE_SLOT_COUNT,
 };
 use crate::state_machine::{ActivityKind, SleepRetirement};
+use crate::theme::{tokens_for, SwitchStyle, TabIndicatorStyle, ThemeTokens};
 
 /// Honest display label required by ADR-007 / Wave 3 brief for Antigravity usage.
 pub const ANTIGRAVITY_USAGE_LABEL: &str = "Session / Tool Activity · Tokens N/A";
@@ -38,22 +40,8 @@ pub const ANTIGRAVITY_USAGE_LABEL: &str = "Session / Tool Activity · Tokens N/A
 /// Shared top header bar height (`dp`) inside the expanded panel.
 pub const EXPANDED_HEADER_H_DP: f32 = 36.0;
 
-// Theme colors (straight sRGB RGBA).
-const BG_NOTCH: ColorRgba = ColorRgba::new(10, 12, 18, 244);
-const BG_CARD: ColorRgba = ColorRgba::new(24, 28, 40, 220);
-const BG_CHIP: ColorRgba = ColorRgba::new(38, 44, 62, 235);
-const BG_CHIP_ACTIVE: ColorRgba = ColorRgba::new(56, 189, 248, 230);
-const BORDER_SUBTLE: ColorRgba = ColorRgba::new(255, 255, 255, 28);
-const BORDER_ALERT: ColorRgba = ColorRgba::new(255, 69, 58, 220);
-const TEXT_PRIMARY: ColorRgba = ColorRgba::new(245, 247, 252, 255);
-const TEXT_MUTED: ColorRgba = ColorRgba::new(165, 174, 194, 255);
-const TEXT_DIM: ColorRgba = ColorRgba::new(115, 124, 145, 255);
-const ACCENT_CYAN: ColorRgba = ColorRgba::new(56, 189, 248, 255);
-const ACCENT_EMERALD: ColorRgba = ColorRgba::new(16, 185, 129, 255);
-const ACCENT_AMBER: ColorRgba = ColorRgba::new(255, 214, 10, 255);
-const ACCENT_RED: ColorRgba = ColorRgba::new(255, 69, 58, 255);
-const ACCENT_PURPLE: ColorRgba = ColorRgba::new(167, 139, 250, 255);
-const ACCENT_WHITE: ColorRgba = ColorRgba::new(255, 255, 255, 255);
+/// Minimum hit target height/width (`dp`) enforced across interactive controls.
+pub const MIN_HIT_TARGET_DP: f32 = 24.0;
 
 /// Result of building one frame: immutable [`RenderScene`] plus clickable action map.
 #[derive(Clone, Debug)]
@@ -87,8 +75,13 @@ impl DeterministicTextMeasurer {
     ) -> f32 {
         let base_factor = match font_family {
             FontFamily::UiMono => 0.60,
-            FontFamily::UiSans => {
-                if matches!(
+            FontFamily::UiSans | FontFamily::UiSansDisplay => {
+                let scale = if font_family == FontFamily::UiSansDisplay {
+                    1.03
+                } else {
+                    1.0
+                };
+                let raw = if matches!(
                     ch,
                     ' ' | 'i' | 'l' | 'I' | '.' | ',' | ':' | ';' | '!' | '|'
                 ) {
@@ -97,6 +90,19 @@ impl DeterministicTextMeasurer {
                     0.82
                 } else {
                     0.56
+                };
+                raw * scale
+            }
+            FontFamily::UiSerif => {
+                if matches!(
+                    ch,
+                    ' ' | 'i' | 'l' | 'I' | '.' | ',' | ':' | ';' | '!' | '|'
+                ) {
+                    0.29
+                } else if matches!(ch, 'm' | 'w' | 'M' | 'W') {
+                    0.86
+                } else {
+                    0.57
                 }
             }
         };
@@ -153,35 +159,83 @@ impl TextMeasurer for DeterministicTextMeasurer {
     }
 }
 
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    if x1 > x0 && y1 > y0 {
+        Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+    } else {
+        None
+    }
+}
+
+fn clip_shape_bounds(shape: &ClipShape) -> Rect {
+    match *shape {
+        ClipShape::Rect(r) | ClipShape::RoundedRect { rect: r, .. } => r,
+        ClipShape::Silhouette(sil) => {
+            let ear = if sil.floating {
+                0.0
+            } else {
+                sil.top_radius_dp.max(0.0)
+            };
+            let half_w = sil.width_dp.max(0.0) * 0.5 + ear;
+            Rect::new(
+                sil.center_x - half_w,
+                0.0,
+                half_w * 2.0,
+                sil.height_dp.max(0.0),
+            )
+        }
+    }
+}
+
 struct SceneEmitter {
     primitives: Vec<ScenePrimitive>,
     zones: Vec<HitZone>,
     actions: BTreeMap<HitZoneId, UiAction>,
     next_zone_id: u32,
     clip_depth: usize,
+    clip_rect_stack: Vec<Rect>,
+    hovered_zone: Option<u32>,
 }
 
 impl SceneEmitter {
-    fn new() -> Self {
+    fn new(hovered_zone: Option<u32>) -> Self {
         Self {
-            primitives: Vec::with_capacity(128),
-            zones: Vec::with_capacity(48),
+            primitives: Vec::with_capacity(160),
+            zones: Vec::with_capacity(64),
             actions: BTreeMap::new(),
             next_zone_id: 1,
             clip_depth: 0,
+            clip_rect_stack: Vec::with_capacity(8),
+            hovered_zone,
         }
     }
 
     fn push_clip(&mut self, shape: ClipShape) {
+        let shape_bounds = clip_shape_bounds(&shape);
+        let next_bounds = if let Some(&prev) = self.clip_rect_stack.last() {
+            intersect_rect(prev, shape_bounds).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0))
+        } else {
+            shape_bounds
+        };
         self.clip_depth += 1;
+        self.clip_rect_stack.push(next_bounds);
         self.primitives.push(ScenePrimitive::ClipPush(shape));
     }
 
     fn pop_clip(&mut self) {
         if self.clip_depth > 0 {
             self.clip_depth -= 1;
+            let _ = self.clip_rect_stack.pop();
             self.primitives.push(ScenePrimitive::ClipPop);
         }
+    }
+
+    fn is_next_hovered(&self) -> bool {
+        self.hovered_zone == Some(self.next_zone_id)
     }
 
     fn rrect(
@@ -201,6 +255,20 @@ impl SceneEmitter {
         });
     }
 
+    fn card(&mut self, rect: Rect, radius_dp: f32, fill: ColorRgba, tokens: &ThemeTokens) {
+        self.rrect(
+            rect,
+            radius_dp,
+            fill,
+            tokens.border_card,
+            if tokens.border_card.is_some() {
+                tokens.border_card_width_dp
+            } else {
+                0.0
+            },
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn text(
         &mut self,
@@ -214,6 +282,39 @@ impl SceneEmitter {
         align: TextAlign,
         ellipsis: bool,
     ) {
+        let min_lh = if font_family == FontFamily::UiSerif {
+            1.35
+        } else {
+            1.25
+        };
+        self.text_lh(
+            key,
+            text,
+            rect,
+            font_family,
+            font_size_dp,
+            font_weight,
+            min_lh,
+            color,
+            align,
+            ellipsis,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_lh(
+        &mut self,
+        key: &str,
+        text: impl Into<String>,
+        rect: Rect,
+        font_family: FontFamily,
+        font_size_dp: f32,
+        font_weight: u16,
+        line_height_mult: f32,
+        color: ColorRgba,
+        align: TextAlign,
+        ellipsis: bool,
+    ) {
         let s = text.into();
         let text_id = fnv1a_64(key.as_bytes()) ^ fnv1a_64(s.as_bytes());
         self.primitives.push(ScenePrimitive::TextRun(TextRun {
@@ -223,7 +324,7 @@ impl SceneEmitter {
             font_family,
             font_size_dp,
             font_weight,
-            line_height_mult: 1.25,
+            line_height_mult,
             color,
             align,
             ellipsis,
@@ -240,44 +341,108 @@ impl SceneEmitter {
         label: impl Into<String>,
         cursor: CursorKind,
         action: UiAction,
-    ) -> HitZoneId {
+    ) -> Option<HitZoneId> {
+        let clipped = if let Some(&viewport) = self.clip_rect_stack.last() {
+            intersect_rect(rect, viewport)?
+        } else if rect.is_empty() {
+            return None;
+        } else {
+            rect
+        };
         let id = HitZoneId(self.next_zone_id);
         self.next_zone_id = self.next_zone_id.saturating_add(1);
         self.zones.push(HitZone {
             id,
-            rect,
+            rect: clipped,
             label: Some(label.into()),
             cursor,
         });
         self.actions.insert(id, action);
-        id
+        Some(id)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn button(
         &mut self,
+        tokens: &ThemeTokens,
         rect: Rect,
         label: &str,
         fill: ColorRgba,
         border: Option<ColorRgba>,
+        border_width_dp: f32,
         text_color: ColorRgba,
         font_size_dp: f32,
+        radius_dp: f32,
+        focused: bool,
         action: UiAction,
     ) {
-        self.rrect(
+        self.button_padded(
+            tokens,
             rect,
-            rect.h.min(10.0) * 0.45,
+            label,
             fill,
             border,
-            if border.is_some() { 1.0 } else { 0.0 },
+            border_width_dp,
+            text_color,
+            font_size_dp,
+            radius_dp,
+            focused,
+            if rect.w <= 30.0 { 2.0 } else { 4.0 },
+            if rect.w <= 30.0 { 2.0 } else { 4.0 },
+            action,
         );
-        self.text(
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn button_padded(
+        &mut self,
+        tokens: &ThemeTokens,
+        rect: Rect,
+        label: &str,
+        fill: ColorRgba,
+        border: Option<ColorRgba>,
+        border_width_dp: f32,
+        text_color: ColorRgba,
+        font_size_dp: f32,
+        radius_dp: f32,
+        focused: bool,
+        pad_left: f32,
+        pad_right: f32,
+        action: UiAction,
+    ) {
+        let hovered = self.is_next_hovered();
+        let stroke = if focused {
+            Some(tokens.outline_interactive)
+        } else {
+            border
+        };
+        let stroke_w = if focused {
+            1.5
+        } else if border.is_some() {
+            border_width_dp
+        } else {
+            0.0
+        };
+        self.rrect(rect, radius_dp, fill, stroke, stroke_w);
+        if hovered {
+            self.rrect(rect, radius_dp, tokens.surface_hover_overlay, None, 0.0);
+        }
+        let line_h = font_size_dp * tokens.line_height_body;
+        let text_y = rect.y + ((rect.h - line_h) * 0.5).max(0.0);
+        let text_h = (rect.bottom() - text_y).clamp(0.0, line_h.min(rect.h));
+        self.text_lh(
             label,
             label,
-            Rect::new(rect.x + 4.0, rect.y + 1.0, (rect.w - 8.0).max(0.0), rect.h),
-            FontFamily::UiSans,
+            Rect::new(
+                rect.x + pad_left,
+                text_y,
+                (rect.w - pad_left - pad_right).max(0.0),
+                text_h,
+            ),
+            tokens.font_body,
             font_size_dp,
             600,
+            tokens.line_height_body,
             text_color,
             TextAlign::Center,
             true,
@@ -307,7 +472,14 @@ impl SceneEmitter {
         }));
     }
 
-    fn usage_ring(&mut self, center: Point, diameter_dp: f32, ratio: f32, critical: bool) {
+    fn usage_ring(
+        &mut self,
+        tokens: &ThemeTokens,
+        center: Point,
+        diameter_dp: f32,
+        ratio: f32,
+        critical: bool,
+    ) {
         let r = diameter_dp * 0.5 - 1.5;
         let stroke = if critical { 2.0 } else { 2.8 };
         self.primitives.push(ScenePrimitive::CircleArc {
@@ -319,11 +491,11 @@ impl SceneEmitter {
             color: ColorRgba::new(255, 255, 255, 42),
         });
         let color = if critical {
-            ACCENT_RED
+            tokens.error_text
         } else if ratio >= 0.75 {
-            ACCENT_AMBER
+            tokens.warning
         } else {
-            ACCENT_CYAN
+            tokens.collapsed_accent
         };
         self.primitives.push(ScenePrimitive::CircleArc {
             center,
@@ -359,7 +531,8 @@ pub fn build_scene_with_actions(
     mono_s: f64,
     local_hour: f32,
 ) -> BuiltScene {
-    let mut emit = SceneEmitter::new();
+    let tokens = tokens_for(state.settings.design_style);
+    let mut emit = SceneEmitter::new(state.hovered_zone);
     let center_x = MAX_SURFACE_WIDTH_DP * 0.5;
     let body_w = (state.springs.width.value as f32).clamp(120.0, 560.0);
     let body_h =
@@ -385,15 +558,34 @@ pub fn build_scene_with_actions(
     };
 
     let has_alert = state.sm.any_waiting_permission();
+    let alert_border = tokens.error.with_alpha(230);
+    let (shell_fill, shell_border) = if state.expanded {
+        (
+            tokens.surface_shell,
+            Some(if has_alert {
+                alert_border
+            } else {
+                tokens.border_shell
+            }),
+        )
+    } else {
+        // P7: Collapsed 34 dp notch stays near-black OLED bezel-stealth.
+        (
+            tokens.surface_collapsed,
+            if has_alert {
+                Some(alert_border)
+            } else if tokens.collapsed_border.a > 0 {
+                Some(tokens.collapsed_border)
+            } else {
+                None
+            },
+        )
+    };
     emit.primitives.push(ScenePrimitive::NotchSilhouetteFill {
         silhouette,
-        fill: BG_NOTCH,
-        border_color: Some(if has_alert {
-            BORDER_ALERT
-        } else {
-            BORDER_SUBTLE
-        }),
-        border_width_dp: 1.0,
+        fill: shell_fill,
+        border_color: shell_border,
+        border_width_dp: if shell_border.is_some() { 1.0 } else { 0.0 },
     });
 
     let mut mask_shapes = Vec::new();
@@ -403,6 +595,7 @@ pub fn build_scene_with_actions(
     if state.expanded {
         build_expanded_scene(
             &mut emit,
+            tokens,
             state,
             measurer,
             left_x,
@@ -413,7 +606,7 @@ pub fn build_scene_with_actions(
             &mut mask_shapes,
         );
     } else {
-        build_closed_scene(&mut emit, state, measurer, center_x, mono_s);
+        build_closed_scene(&mut emit, tokens, state, measurer, center_x, mono_s);
     }
     emit.pop_clip();
     emit.drain_balanced_clips();
@@ -496,6 +689,7 @@ fn compute_frame_demand(state: &AppState, mono_s: f64) -> FrameDemand {
 
 fn build_closed_scene(
     emit: &mut SceneEmitter,
+    tokens: &ThemeTokens,
     state: &AppState,
     measurer: &dyn TextMeasurer,
     center_x: f32,
@@ -517,7 +711,7 @@ fn build_closed_scene(
     let mut x = body_x + 10.0;
     let surfaced = state.sm.sorted_surfaced_keys();
 
-    // Subtle 2 dp art-color progress hairline along bottom edge when playing media.
+    // Subtle 2 dp art-color (or active-style accent) progress hairline along bottom edge.
     if let Some(ref media) = state.media {
         if media.is_playing && media.duration_s > 0.0 && layout.mode != ClosedNotchMode::IdleMinimal
         {
@@ -526,7 +720,9 @@ fn build_closed_scene(
                 .active_lyric
                 .metadata
                 .art_color_rgb
-                .map_or(ACCENT_CYAN, |[r, g, b]| ColorRgba::new(r, g, b, 220));
+                .map_or(tokens.collapsed_accent, |[r, g, b]| {
+                    ColorRgba::new(r, g, b, 220)
+                });
             emit.rrect(
                 Rect::new(
                     body_x + 14.0,
@@ -547,18 +743,18 @@ fn build_closed_scene(
             "closed.clock",
             &state.clock_label,
             Rect::new(body_x + 12.0, 7.0, body_w - 40.0, 20.0),
-            FontFamily::UiSans,
+            tokens.font_body,
             12.5,
             600,
-            TEXT_PRIMARY,
+            tokens.text_primary,
             TextAlign::Center,
             false,
         );
-        // Subtle sleeping dot.
+        // Subtle sleeping dot adopting active style inner accent (P7).
         emit.rrect(
             Rect::new(body_x + body_w - 22.0, 14.0, 6.0, 6.0),
             3.0,
-            ColorRgba::new(147, 197, 253, 180),
+            tokens.collapsed_sleeping_dot,
             None,
             0.0,
         );
@@ -579,15 +775,21 @@ fn build_closed_scene(
                 opacity: 1.0,
             }));
         } else {
-            emit.rrect(thumb_rect, 4.0, BG_CHIP, Some(BORDER_SUBTLE), 1.0);
+            emit.rrect(
+                thumb_rect,
+                4.0,
+                tokens.surface_chip,
+                Some(tokens.divider),
+                1.0,
+            );
             emit.text(
                 "closed.thumb_note",
                 "♪",
                 thumb_rect,
-                FontFamily::UiSans,
+                tokens.font_body,
                 11.0,
                 600,
-                ACCENT_CYAN,
+                tokens.collapsed_accent,
                 TextAlign::Center,
                 false,
             );
@@ -623,16 +825,22 @@ fn build_closed_scene(
                 } else {
                     surfaced.len() - 1
                 };
-                let badge = Rect::new(x + 16.0, 20.0, 9.0, 9.0);
-                emit.rrect(badge, 4.5, ACCENT_CYAN, Some(BG_NOTCH), 1.0);
+                let badge = Rect::new(x + 16.0, 20.0, 10.0, 10.0);
+                emit.rrect(
+                    badge,
+                    5.0,
+                    tokens.collapsed_accent,
+                    Some(tokens.surface_collapsed),
+                    1.0,
+                );
                 emit.text(
                     "closed.sub_badge",
                     format!("{badge_num}"),
                     Rect::new(badge.x, badge.y - 0.5, badge.w, badge.h),
-                    FontFamily::UiSans,
-                    7.5,
+                    tokens.font_body,
+                    8.0,
                     700,
-                    BG_NOTCH,
+                    tokens.on_accent_primary,
                     TextAlign::Center,
                     false,
                 );
@@ -646,7 +854,7 @@ fn build_closed_scene(
         }
     }
 
-    // Alert `!` / `?` badge (NEVER hidden during AlertPreempt!).
+    // Alert `!` / `?` badge (NEVER hidden during AlertPreempt!; AA foreground on error/warning).
     if layout.show_alert_badge {
         if layout.visible_mascots > 0 {
             x += 4.0;
@@ -656,7 +864,11 @@ fn build_closed_scene(
         emit.rrect(
             badge_rect,
             8.0,
-            if is_perm { ACCENT_RED } else { ACCENT_AMBER },
+            if is_perm {
+                tokens.error
+            } else {
+                tokens.warning
+            },
             None,
             0.0,
         );
@@ -664,10 +876,14 @@ fn build_closed_scene(
             "closed.alert_bang",
             if is_perm { "!" } else { "?" },
             badge_rect,
-            FontFamily::UiSans,
+            tokens.font_body,
             11.0,
             700,
-            if is_perm { ACCENT_WHITE } else { BG_NOTCH },
+            if is_perm {
+                tokens.on_error
+            } else {
+                tokens.on_warning
+            },
             TextAlign::Center,
             false,
         );
@@ -683,10 +899,10 @@ fn build_closed_scene(
             "closed.alert_text",
             alert_text,
             rect,
-            FontFamily::UiSans,
+            tokens.font_body,
             12.0,
             600,
-            ColorRgba::new(255, 190, 185, 255),
+            tokens.on_error_container,
             TextAlign::Left,
             true,
         );
@@ -706,7 +922,7 @@ fn build_closed_scene(
             state.active_lyric.line_text.clone()
         };
         let text_w =
-            measurer.measure_text_width(0xC105_ED01, &line_text, FontFamily::UiSans, 12.5, 600);
+            measurer.measure_text_width(0xC105_ED01, &line_text, tokens.font_body, 12.5, 600);
         let scroll_x = if text_w > layout.lyric_box_w_dp && !state.settings.reduced_motion {
             if state.active_lyric.word_span_utf16.is_some() {
                 state.springs.lyric_pan_x.value as f32
@@ -727,14 +943,14 @@ fn build_closed_scene(
             text_id: fnv1a_64(line_text.as_bytes()),
             text: line_text,
             rect: lyric_rect,
-            font_family: FontFamily::UiSans,
+            font_family: tokens.font_body,
             font_size_dp: 12.5,
             font_weight: 600,
             line_height_mult: 1.35,
             color: if state.active_lyric.is_buffering {
-                TEXT_MUTED
+                tokens.text_muted
             } else {
-                TEXT_PRIMARY
+                tokens.text_primary
             },
             align: if text_w <= layout.lyric_box_w_dp {
                 TextAlign::Center
@@ -747,7 +963,7 @@ fn build_closed_scene(
             } else {
                 state.active_lyric.word_span_utf16
             },
-            highlight_color: Some(ACCENT_CYAN),
+            highlight_color: Some(tokens.collapsed_accent),
             highlight_progress: state.active_lyric.word_progress,
             scroll_offset_x_dp: scroll_x,
         }));
@@ -757,10 +973,10 @@ fn build_closed_scene(
             "closed.clock_agents",
             &state.clock_label,
             Rect::new(mid_x, 7.0, 44.0, 20.0),
-            FontFamily::UiSans,
+            tokens.font_body,
             12.0,
             600,
-            TEXT_PRIMARY,
+            tokens.text_primary,
             TextAlign::Center,
             false,
         );
@@ -776,7 +992,7 @@ fn build_closed_scene(
             right_x + layout.ring_diameter_dp * 0.5,
             layout.height_dp * 0.5,
         );
-        emit.usage_ring(center, layout.ring_diameter_dp, ratio, crit);
+        emit.usage_ring(tokens, center, layout.ring_diameter_dp, ratio, crit);
         right_x -= 6.0;
     }
 
@@ -784,6 +1000,7 @@ fn build_closed_scene(
         right_x -= EQ_WIDTH_DP;
         draw_equalizer_bars(
             emit,
+            tokens,
             right_x,
             layout.height_dp * 0.5,
             state.active_lyric.is_buffering,
@@ -792,14 +1009,18 @@ fn build_closed_scene(
                 .active_lyric
                 .metadata
                 .art_color_rgb
-                .map_or(ACCENT_CYAN, |[r, g, b]| ColorRgba::new(r, g, b, 255)),
+                .map_or(tokens.collapsed_accent, |[r, g, b]| {
+                    ColorRgba::new(r, g, b, 255)
+                }),
             mono_s,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_equalizer_bars(
     emit: &mut SceneEmitter,
+    tokens: &ThemeTokens,
     x0: f32,
     mid_y: f32,
     is_buffering: bool,
@@ -819,7 +1040,7 @@ fn draw_equalizer_bars(
         emit.rrect(
             Rect::new(bx, mid_y - h * 0.5, 2.2, h),
             1.1,
-            if is_buffering { TEXT_DIM } else { color },
+            if is_buffering { tokens.text_dim } else { color },
             None,
             0.0,
         );
@@ -829,6 +1050,7 @@ fn draw_equalizer_bars(
 #[allow(clippy::too_many_arguments)]
 fn build_expanded_scene(
     emit: &mut SceneEmitter,
+    tokens: &ThemeTokens,
     state: &AppState,
     measurer: &dyn TextMeasurer,
     left_x: f32,
@@ -839,7 +1061,7 @@ fn build_expanded_scene(
     mask_shapes: &mut Vec<ClipShape>,
 ) {
     // Shared 36 dp top header bar.
-    draw_expanded_header(emit, state, left_x, body_w);
+    draw_expanded_header(emit, tokens, state, left_x, body_w);
 
     let content_y = EXPANDED_HEADER_H_DP + 4.0;
     let content_h = (body_h - content_y - 8.0).max(0.0);
@@ -851,72 +1073,112 @@ fn build_expanded_scene(
     );
 
     match state.active_tab {
-        ActiveTab::Notchi => {
-            build_tab_notchi(emit, state, content_rect, mono_s, local_hour, mask_shapes)
-        }
-        ActiveTab::Lyrics => build_tab_lyrics(emit, state, measurer, content_rect, mono_s),
-        ActiveTab::Usage => build_tab_usage(emit, state, content_rect),
-        ActiveTab::Settings => build_tab_settings(emit, state, content_rect),
+        ActiveTab::Notchi => build_tab_notchi(
+            emit,
+            tokens,
+            state,
+            content_rect,
+            mono_s,
+            local_hour,
+            mask_shapes,
+        ),
+        ActiveTab::Lyrics => build_tab_lyrics(emit, tokens, state, measurer, content_rect, mono_s),
+        ActiveTab::Usage => build_tab_usage(emit, tokens, state, content_rect),
+        ActiveTab::Settings => build_tab_settings(emit, tokens, state, content_rect),
     }
 }
 
-fn draw_expanded_header(emit: &mut SceneEmitter, state: &AppState, left_x: f32, body_w: f32) {
-    let y = 7.0;
-    let h = 24.0;
+fn draw_expanded_header(
+    emit: &mut SceneEmitter,
+    tokens: &ThemeTokens,
+    state: &AppState,
+    left_x: f32,
+    body_w: f32,
+) {
+    let y = 6.0;
+    let h = MIN_HIT_TARGET_DP; // 24.0 dp
 
-    // Left controls: Pin + Mute (or <- Back when drilled into subagent).
+    // Left controls: Pin (32..58) + Mute/Back (62..90).
     let pin_rect = Rect::new(left_x + 32.0, y, 26.0, h);
     emit.button(
+        tokens,
         pin_rect,
         if state.pinned { "P*" } else { "P" },
         if state.pinned {
-            BG_CHIP_ACTIVE
+            tokens.accent_primary
         } else {
-            BG_CHIP
+            tokens.surface_chip
         },
-        Some(BORDER_SUBTLE),
-        if state.pinned { BG_NOTCH } else { TEXT_PRIMARY },
-        10.5,
+        tokens.border_card,
+        tokens.border_card_width_dp,
+        if state.pinned {
+            tokens.on_accent_primary
+        } else {
+            tokens.text_primary
+        },
+        10.0,
+        tokens.radius_button_dp,
+        false,
         UiAction::TogglePin,
     );
 
     let second_left = Rect::new(left_x + 62.0, y, 28.0, h);
     if state.drilled_subagent.is_some() {
         emit.button(
+            tokens,
             second_left,
             "←",
-            BG_CHIP,
-            Some(BORDER_SUBTLE),
-            TEXT_PRIMARY,
+            tokens.surface_chip,
+            tokens.border_card,
+            tokens.border_card_width_dp,
+            tokens.text_primary,
             11.0,
+            tokens.radius_button_dp,
+            false,
             UiAction::BackFromSubagent,
         );
     } else {
         emit.button(
+            tokens,
             second_left,
             if state.settings.muted { "M×" } else { "♪" },
             if state.settings.muted {
-                ColorRgba::new(120, 40, 40, 220)
+                tokens.error_container
             } else {
-                BG_CHIP
+                tokens.surface_chip
             },
-            Some(BORDER_SUBTLE),
-            TEXT_PRIMARY,
+            if state.settings.muted {
+                Some(tokens.error)
+            } else {
+                tokens.border_card
+            },
+            1.0,
+            if state.settings.muted {
+                tokens.on_error_container
+            } else {
+                tokens.text_primary
+            },
             10.5,
+            tokens.radius_button_dp,
+            false,
             UiAction::ToggleMute,
         );
     }
 
-    // Center segmented tab capsule.
+    // Center segmented tab bar: 244 dp centered at 118..362 on 480 dp (158..402 on 560 dp).
     let pill_w = 244.0_f32.min((body_w - 190.0).max(160.0));
     let pill_x = left_x + (body_w - pill_w) * 0.5;
     let pill_rect = Rect::new(pill_x, y, pill_w, h);
     emit.rrect(
         pill_rect,
-        12.0,
-        ColorRgba::new(20, 24, 34, 240),
-        Some(BORDER_SUBTLE),
-        1.0,
+        tokens.radius_nav_capsule_dp,
+        tokens.surface_card,
+        tokens.border_card,
+        if tokens.border_card.is_some() {
+            tokens.border_card_width_dp
+        } else {
+            0.0
+        },
     );
 
     let tab_w = (pill_w - 6.0) / 4.0;
@@ -927,33 +1189,101 @@ fn draw_expanded_header(emit: &mut SceneEmitter, state: &AppState, left_x: f32, 
 
     for tab in ActiveTab::ALL {
         let tx = pill_x + 3.0 + (tab.index() as f32) * tab_w;
-        let t_rect = Rect::new(tx, y + 2.0, tab_w, h - 4.0);
+        let t_rect = Rect::new(tx, y, tab_w, h); // Full 24 dp hit target height.
+        let visual_rect = Rect::new(tx, y + 2.0, tab_w, h - 4.0);
         let active = state.active_tab == tab;
-        emit.button(
+        let hovered = emit.is_next_hovered();
+
+        match tokens.tab_indicator {
+            TabIndicatorStyle::FilledPill => {
+                if active {
+                    emit.rrect(
+                        visual_rect,
+                        (visual_rect.h * 0.5).min(tokens.radius_nav_capsule_dp),
+                        tokens.accent_primary_container,
+                        None,
+                        0.0,
+                    );
+                } else if hovered {
+                    emit.rrect(
+                        visual_rect,
+                        (visual_rect.h * 0.5).min(tokens.radius_nav_capsule_dp),
+                        tokens.surface_hover_overlay,
+                        None,
+                        0.0,
+                    );
+                }
+            }
+            TabIndicatorStyle::BottomUnderline => {
+                if hovered && !active {
+                    emit.rrect(
+                        visual_rect,
+                        tokens.radius_button_dp,
+                        tokens.surface_hover_overlay,
+                        None,
+                        0.0,
+                    );
+                }
+                if active {
+                    // Crisp 2 dp terracotta underline (zero filled pill!).
+                    emit.rrect(
+                        Rect::new(t_rect.x + 8.0, t_rect.bottom() - 2.5, t_rect.w - 16.0, 2.0),
+                        1.0,
+                        tokens.accent_primary,
+                        None,
+                        0.0,
+                    );
+                }
+            }
+        }
+
+        let label_col = if active {
+            match tokens.tab_indicator {
+                TabIndicatorStyle::FilledPill => tokens.on_accent_primary_container,
+                TabIndicatorStyle::BottomUnderline => tokens.text_primary,
+            }
+        } else {
+            tokens.text_muted
+        };
+        let label_y = match tokens.tab_indicator {
+            TabIndicatorStyle::FilledPill => y + 5.0,
+            TabIndicatorStyle::BottomUnderline => y + 4.0,
+        };
+        emit.text_lh(
+            tab.label(),
+            tab.label(),
+            Rect::new(t_rect.x + 2.0, label_y, (t_rect.w - 4.0).max(0.0), 16.0),
+            tokens.font_body,
+            10.0,
+            if active {
+                tokens.tab_active_weight
+            } else {
+                tokens.tab_inactive_weight
+            },
+            tokens.line_height_body,
+            label_col,
+            TextAlign::Center,
+            true,
+        );
+        emit.zone(
             t_rect,
             tab.label(),
-            if active {
-                BG_CHIP_ACTIVE
-            } else {
-                ColorRgba::TRANSPARENT
-            },
-            None,
-            if active { BG_NOTCH } else { TEXT_MUTED },
-            10.5,
+            CursorKind::Pointer,
             UiAction::SwitchTab(tab),
         );
-        // Status dots.
+
+        // Status dot pinned strictly to top-right corner (`right-4, y+2`) — zero "Settings" overlap!
         let dot_color = match tab {
-            ActiveTab::Notchi if state.sm.any_waiting_permission() => Some(ACCENT_RED),
-            ActiveTab::Notchi if state.sm.any_asking_question() => Some(ACCENT_AMBER),
-            ActiveTab::Lyrics if playing => Some(ACCENT_CYAN),
-            ActiveTab::Settings if unhealthy => Some(ACCENT_AMBER),
+            ActiveTab::Notchi if state.sm.any_waiting_permission() => Some(tokens.error_text),
+            ActiveTab::Notchi if state.sm.any_asking_question() => Some(tokens.warning),
+            ActiveTab::Lyrics if playing => Some(tokens.accent_primary_text),
+            ActiveTab::Settings if unhealthy => Some(tokens.warning),
             _ => None,
         };
         if let Some(dc) = dot_color {
             emit.rrect(
-                Rect::new(t_rect.right() - 8.0, t_rect.y + 3.0, 5.0, 5.0),
-                2.5,
+                Rect::new(t_rect.right() - 6.0, t_rect.y + 2.0, 4.0, 4.0),
+                2.0,
                 dc,
                 None,
                 0.0,
@@ -961,21 +1291,123 @@ fn draw_expanded_header(emit: &mut SceneEmitter, state: &AppState, left_x: f32, 
         }
     }
 
-    // Right close button.
+    // Single whole-button 42x24 dp `G|A` cycle toggle (`x = 371..413` on 480 dp; 9 dp margins).
+    let style_rect = Rect::new(left_x + body_w - 109.0, y, 42.0, h);
+    let style_hovered = emit.is_next_hovered();
+    let is_google = state.settings.design_style == DesignStyle::Google;
+    let sw_r = tokens.radius_chip_dp.min(h * 0.5);
+    emit.rrect(
+        style_rect,
+        sw_r,
+        tokens.surface_card,
+        Some(tokens.outline_interactive),
+        1.0,
+    );
+    if style_hovered {
+        emit.rrect(style_rect, sw_r, tokens.surface_hover_overlay, None, 0.0);
+    }
+    let active_half = if is_google {
+        Rect::new(style_rect.x + 2.0, style_rect.y + 2.0, 19.0, h - 4.0)
+    } else {
+        Rect::new(style_rect.x + 21.0, style_rect.y + 2.0, 19.0, h - 4.0)
+    };
+    match tokens.tab_indicator {
+        TabIndicatorStyle::FilledPill => {
+            emit.rrect(
+                active_half,
+                (active_half.h * 0.5).min(sw_r),
+                tokens.accent_primary_container,
+                None,
+                0.0,
+            );
+        }
+        TabIndicatorStyle::BottomUnderline => {
+            emit.rrect(
+                active_half,
+                tokens.radius_tag_dp,
+                tokens.surface_elevated,
+                None,
+                0.0,
+            );
+            emit.rrect(
+                Rect::new(
+                    active_half.x + 3.0,
+                    active_half.bottom() - 2.0,
+                    active_half.w - 6.0,
+                    2.0,
+                ),
+                1.0,
+                tokens.accent_primary,
+                None,
+                0.0,
+            );
+        }
+    }
+    emit.text_lh(
+        "header.style_g",
+        "G",
+        Rect::new(style_rect.x + 2.0, style_rect.y + 5.0, 19.0, 14.0),
+        tokens.font_body,
+        9.5,
+        if is_google { 700 } else { 500 },
+        tokens.line_height_body,
+        if is_google {
+            match tokens.tab_indicator {
+                TabIndicatorStyle::FilledPill => tokens.on_accent_primary_container,
+                TabIndicatorStyle::BottomUnderline => tokens.text_primary,
+            }
+        } else {
+            tokens.text_dim
+        },
+        TextAlign::Center,
+        false,
+    );
+    emit.text_lh(
+        "header.style_a",
+        "A",
+        Rect::new(style_rect.x + 21.0, style_rect.y + 5.0, 19.0, 14.0),
+        tokens.font_body,
+        9.5,
+        if !is_google { 700 } else { 500 },
+        tokens.line_height_body,
+        if !is_google {
+            match tokens.tab_indicator {
+                TabIndicatorStyle::FilledPill => tokens.on_accent_primary_container,
+                TabIndicatorStyle::BottomUnderline => tokens.text_primary,
+            }
+        } else {
+            tokens.text_dim
+        },
+        TextAlign::Center,
+        false,
+    );
+    emit.zone(
+        style_rect,
+        "header.design_style_toggle",
+        CursorKind::Pointer,
+        UiAction::ToggleDesignStyle,
+    );
+
+    // Right close button (`422..448` on 480 dp).
     let close_rect = Rect::new(left_x + body_w - 58.0, y, 26.0, h);
     emit.button(
+        tokens,
         close_rect,
         "×",
-        BG_CHIP,
-        Some(BORDER_SUBTLE),
-        TEXT_PRIMARY,
+        tokens.surface_chip,
+        tokens.border_card,
+        tokens.border_card_width_dp,
+        tokens.text_primary,
         12.0,
+        tokens.radius_button_dp,
+        false,
         UiAction::Collapse,
     );
 }
 
 fn build_tab_notchi(
     emit: &mut SceneEmitter,
+    tokens: &ThemeTokens,
     state: &AppState,
     rect: Rect,
     mono_s: f64,
@@ -985,19 +1417,20 @@ fn build_tab_notchi(
     // 1. Grass Island header (112 dp tall).
     let island_h = 112.0_f32.min(rect.h);
     let island_rect = Rect::new(rect.x, rect.y, rect.w, island_h);
-    let sky = compute_sky_palette(
+    let sky = compute_sky_palette_themed(
         state.settings.sky_mode,
         state.settings.terrain,
         local_hour,
         mono_s,
+        tokens.use_warm_sky,
     );
     emit.push_clip(ClipShape::RoundedRect {
         rect: island_rect,
-        radius_dp: 12.0,
+        radius_dp: tokens.radius_card_dp,
     });
     emit.primitives.push(ScenePrimitive::LinearGradient {
         rect: island_rect,
-        radius_dp: 12.0,
+        radius_dp: tokens.radius_card_dp,
         start: Point::new(island_rect.x, island_rect.y),
         end: Point::new(island_rect.x, island_rect.bottom()),
         stops: vec![
@@ -1048,7 +1481,7 @@ fn build_tab_notchi(
         emit.rrect(
             Rect::new(island_rect.right() - 40.0, island_rect.y + 12.0, 14.0, 14.0),
             7.0,
-            ColorRgba::new(241, 245, 249, 235),
+            tokens.text_primary.with_alpha(235),
             None,
             0.0,
         );
@@ -1112,7 +1545,7 @@ fn build_tab_notchi(
                         2.0,
                     ),
                     1.0,
-                    ACCENT_AMBER,
+                    tokens.warning,
                     None,
                     0.0,
                 );
@@ -1174,29 +1607,29 @@ fn build_tab_notchi(
             UiAction::SelectSession(key.clone()),
         );
 
-        // Hover / status bubble pill above selected mascot.
+        // Status bubble pill above selected mascot.
         if state.sm.selected_session.as_ref() == Some(key) {
             let bubble = Rect::new(
-                lane.bubble_anchor_x - 36.0,
-                (lane.bubble_anchor_y - 16.0).max(island_rect.y + 4.0),
-                72.0,
-                15.0,
+                lane.bubble_anchor_x - 38.0,
+                (lane.bubble_anchor_y - 18.0).max(island_rect.y + 4.0),
+                76.0,
+                16.0,
             );
             emit.rrect(
                 bubble,
-                7.5,
-                ColorRgba::new(10, 12, 18, 210),
-                Some(BORDER_SUBTLE),
+                tokens.radius_tag_dp.min(8.0),
+                tokens.surface_card,
+                Some(tokens.divider),
                 1.0,
             );
             emit.text(
                 "island.bubble",
                 rec.displayed_state.as_str(),
-                bubble,
-                FontFamily::UiSans,
+                Rect::new(bubble.x + 2.0, bubble.y + 1.0, bubble.w - 4.0, bubble.h),
+                tokens.font_body,
                 9.0,
                 600,
-                TEXT_PRIMARY,
+                tokens.text_primary,
                 TextAlign::Center,
                 true,
             );
@@ -1217,15 +1650,15 @@ fn build_tab_notchi(
         }
         if lane.overflow_minis > 0 {
             let pill = Rect::new(lane.x + lane.size - 16.0, lane.y + 2.0, 20.0, 14.0);
-            emit.rrect(pill, 7.0, BG_CHIP, None, 0.0);
+            emit.rrect(pill, tokens.radius_tag_dp, tokens.surface_chip, None, 0.0);
             emit.text(
                 "island.mini_overflow",
                 format!("+{}", lane.overflow_minis),
                 pill,
-                FontFamily::UiSans,
+                tokens.font_body,
                 9.0,
                 700,
-                TEXT_PRIMARY,
+                tokens.text_primary,
                 TextAlign::Center,
                 false,
             );
@@ -1234,34 +1667,44 @@ fn build_tab_notchi(
 
     if overflow_parents > 0 {
         let badge = Rect::new(island_rect.right() - 34.0, island_rect.y + 8.0, 26.0, 16.0);
-        emit.rrect(badge, 8.0, BG_CHIP, Some(BORDER_SUBTLE), 1.0);
+        emit.rrect(
+            badge,
+            tokens.radius_tag_dp,
+            tokens.surface_chip,
+            Some(tokens.divider),
+            1.0,
+        );
         emit.text(
             "island.parent_overflow",
             format!("+{overflow_parents}"),
             badge,
-            FontFamily::UiSans,
+            tokens.font_body,
             10.0,
             700,
-            TEXT_PRIMARY,
+            tokens.text_primary,
             TextAlign::Center,
             false,
         );
     }
 
-    // Island-only toggle chevron in bottom-right of island.
+    // Island-only toggle chevron (>= 24x24 dp hit target!).
     let chev = Rect::new(
         island_rect.right() - 28.0,
-        island_rect.bottom() - 22.0,
-        22.0,
-        18.0,
+        island_rect.bottom() - 26.0,
+        MIN_HIT_TARGET_DP,
+        MIN_HIT_TARGET_DP,
     );
     emit.button(
+        tokens,
         chev,
         if state.island_only { "▼" } else { "▲" },
-        ColorRgba::new(10, 12, 18, 175),
-        Some(BORDER_SUBTLE),
-        TEXT_PRIMARY,
+        tokens.surface_shell.with_alpha(200),
+        Some(tokens.divider),
+        1.0,
+        tokens.text_primary,
         9.5,
+        tokens.radius_button_dp,
+        false,
         UiAction::ToggleIslandOnly,
     );
 
@@ -1278,29 +1721,43 @@ fn build_tab_notchi(
         let mut sx = rect.x;
         for (i, key) in surfaced.iter().take(4).enumerate() {
             if let Some(rec) = state.sm.sessions.get(key) {
-                let chip_w = 104.0_f32.min((rect.w - 12.0) / 4.0);
+                let chip_w = 108.0_f32.min((rect.w - 12.0) / 4.0);
                 let active = state.sm.selected_session.as_ref() == Some(key);
                 let prov_tag = match rec.key.provider {
                     AgentProvider::Antigravity => "AG",
                     AgentProvider::OpenCode => "OC",
                 };
-                let chip = Rect::new(sx, y, chip_w, 22.0);
-                emit.button(
+                let chip = Rect::new(sx, y, chip_w, MIN_HIT_TARGET_DP);
+                emit.button_padded(
+                    tokens,
                     chip,
                     &format!("{prov_tag} · {}", rec.workspace_label),
                     if active {
-                        ColorRgba::new(56, 189, 248, 70)
+                        tokens.accent_primary_container
                     } else {
-                        BG_CHIP
+                        tokens.surface_chip
                     },
-                    Some(if active { ACCENT_CYAN } else { BORDER_SUBTLE }),
-                    TEXT_PRIMARY,
+                    if active {
+                        Some(tokens.accent_primary)
+                    } else {
+                        tokens.border_card
+                    },
+                    1.0,
+                    if active {
+                        tokens.on_accent_primary_container
+                    } else {
+                        tokens.text_primary
+                    },
                     10.0,
+                    tokens.radius_chip_dp.min(chip.h * 0.5),
+                    false,
+                    16.0,
+                    4.0,
                     UiAction::SelectSession(key.clone()),
                 );
                 let dot_rgba = HUE_RAMPS[(rec.hue_slot as usize) % HUE_SLOT_COUNT][1];
                 emit.rrect(
-                    Rect::new(chip.x + 5.0, chip.y + 8.0, 6.0, 6.0),
+                    Rect::new(chip.x + 6.0, chip.y + 9.0, 6.0, 6.0),
                     3.0,
                     ColorRgba::new(dot_rgba[0], dot_rgba[1], dot_rgba[2], 255),
                     None,
@@ -1312,22 +1769,34 @@ fn build_tab_notchi(
                 }
             }
         }
-        y += 28.0;
+        y += 30.0;
     }
 
-    // 3. Active session header + Jump to Window + color dot popover.
+    // 3. Active session header + Jump to Window (color popover deferred to topmost z-order!).
+    let mut deferred_color_popover: Option<(Rect, notchi_protocol::ProviderSessionKey)> = None;
     if let Some(rec) = state.sm.active_session() {
         let dot_rgba = HUE_RAMPS[(rec.hue_slot as usize) % HUE_SLOT_COUNT][1];
-        let dot_rect = Rect::new(rect.x, y + 5.0, 14.0, 14.0);
+        let dot_hit = Rect::new(rect.x, y, MIN_HIT_TARGET_DP, MIN_HIT_TARGET_DP);
+        let dot_hovered = emit.is_next_hovered();
+        if dot_hovered {
+            emit.rrect(
+                dot_hit,
+                tokens.radius_button_dp,
+                tokens.surface_hover_overlay,
+                None,
+                0.0,
+            );
+        }
+        let dot_visual = Rect::new(dot_hit.x + 5.0, dot_hit.y + 5.0, 14.0, 14.0);
         emit.rrect(
-            dot_rect,
+            dot_visual,
             7.0,
             ColorRgba::new(dot_rgba[0], dot_rgba[1], dot_rgba[2], 255),
-            Some(TEXT_PRIMARY),
+            Some(tokens.text_primary),
             1.0,
         );
         emit.zone(
-            dot_rect,
+            dot_hit,
             "session.color_dot",
             CursorKind::Pointer,
             UiAction::ToggleColorPopover,
@@ -1342,59 +1811,44 @@ fn build_tab_notchi(
                 rec.workspace_label,
                 branch
             ),
-            Rect::new(rect.x + 22.0, y + 2.0, rect.w - 134.0, 20.0),
-            FontFamily::UiSans,
-            11.5,
-            600,
-            TEXT_PRIMARY,
+            Rect::new(rect.x + 28.0, y + 4.0, rect.w - 140.0, 20.0),
+            tokens.font_display,
+            12.0,
+            700,
+            tokens.text_primary,
             TextAlign::Left,
             true,
         );
-        let jump_rect = Rect::new(rect.right() - 104.0, y, 104.0, 22.0);
+        let jump_rect = Rect::new(rect.right() - 104.0, y, 104.0, MIN_HIT_TARGET_DP);
         emit.button(
+            tokens,
             jump_rect,
             "Jump to Window",
-            BG_CHIP,
-            Some(BORDER_SUBTLE),
-            TEXT_PRIMARY,
+            tokens.surface_card,
+            tokens.border_card,
+            tokens.border_card_width_dp,
+            tokens.text_primary,
             10.0,
+            tokens.radius_button_dp,
+            false,
             UiAction::JumpToWindow(rec.key.clone()),
         );
 
-        // Color popover if open.
         if state.color_popover_open {
-            let pop = Rect::new(rect.x, y + 24.0, 136.0, 26.0);
-            mask_shapes.push(ClipShape::RoundedRect {
-                rect: pop,
-                radius_dp: 8.0,
-            });
-            emit.rrect(pop, 8.0, BG_NOTCH, Some(BORDER_SUBTLE), 1.0);
-            for (slot, ramp) in HUE_RAMPS.iter().enumerate() {
-                let c = ramp[1];
-                let sw = Rect::new(pop.x + 8.0 + (slot as f32) * 20.0, pop.y + 6.0, 14.0, 14.0);
-                emit.rrect(sw, 7.0, ColorRgba::new(c[0], c[1], c[2], 255), None, 0.0);
-                emit.zone(
-                    sw,
-                    format!("swatch.{slot}"),
-                    CursorKind::Pointer,
-                    UiAction::SetSessionColor {
-                        key: rec.key.clone(),
-                        hue_slot: slot as u8,
-                    },
-                );
-            }
+            deferred_color_popover =
+                Some((Rect::new(rect.x, y + 26.0, 152.0, 32.0), rec.key.clone()));
         }
         y += 30.0;
 
         // Permission / Question / Soft LongWaitHint banner.
         if rec.derived_state == NotchiState::WaitingPermission {
             let stale = rec.is_permission_stale(mono_s);
-            let banner = Rect::new(rect.x, y, rect.w, 38.0);
+            let banner = Rect::new(rect.x, y, rect.w, 40.0);
             emit.rrect(
                 banner,
-                8.0,
-                ColorRgba::new(110, 26, 26, 210),
-                Some(ACCENT_RED),
+                tokens.radius_well_dp.min(10.0),
+                tokens.error_container,
+                Some(tokens.error),
                 1.0,
             );
             let msg = rec.active_alert_summary().unwrap_or("Permission required");
@@ -1406,87 +1860,120 @@ fn build_tab_notchi(
             emit.text(
                 "notchi.perm_banner",
                 truncate_grapheme_ellipsis(&label, 42),
-                Rect::new(banner.x + 10.0, banner.y + 9.0, banner.w - 92.0, 20.0),
-                FontFamily::UiSans,
+                Rect::new(banner.x + 10.0, banner.y + 11.0, banner.w - 92.0, 20.0),
+                tokens.font_body,
                 11.0,
                 600,
-                TEXT_PRIMARY,
+                tokens.on_error_container,
                 TextAlign::Left,
                 true,
             );
             emit.button(
-                Rect::new(banner.right() - 74.0, banner.y + 8.0, 64.0, 22.0),
+                tokens,
+                Rect::new(
+                    banner.right() - 74.0,
+                    banner.y + 8.0,
+                    64.0,
+                    MIN_HIT_TARGET_DP,
+                ),
                 "Dismiss",
-                ACCENT_RED,
+                tokens.error,
                 None,
-                ACCENT_WHITE,
+                0.0,
+                tokens.on_error,
                 10.0,
+                tokens.radius_button_dp,
+                false,
                 UiAction::DismissPermission(rec.key.clone()),
             );
-            y += 44.0;
+            y += 46.0;
         } else if rec.long_wait_hint {
-            let hint = Rect::new(rect.x, y, rect.w, 24.0);
+            let hint = Rect::new(rect.x, y, rect.w, 26.0);
             emit.rrect(
                 hint,
-                6.0,
-                ColorRgba::new(88, 68, 12, 180),
-                Some(ACCENT_AMBER),
+                tokens.radius_tag_dp.max(6.0),
+                tokens.warning_container,
+                Some(tokens.warning),
                 1.0,
             );
             emit.text(
                 "notchi.long_wait",
                 "Long wait (>15 s) — check terminal/IDE",
-                Rect::new(hint.x + 8.0, hint.y + 3.0, hint.w - 16.0, 18.0),
-                FontFamily::UiSans,
+                Rect::new(hint.x + 8.0, hint.y + 4.0, hint.w - 16.0, 18.0),
+                tokens.font_body,
                 10.5,
                 500,
-                ACCENT_AMBER,
+                tokens.on_warning_container,
                 TextAlign::Left,
                 true,
             );
-            y += 30.0;
+            y += 32.0;
         }
 
-        // 4. Scrollable live Activity Feed.
-        let footer_h = 26.0;
+        // 4. Scrollable live Activity Feed (single well, zero card-in-card).
+        let footer_h = MIN_HIT_TARGET_DP;
         let feed_h = (rect.bottom() - y - footer_h - 6.0).max(40.0);
         let feed_rect = Rect::new(rect.x, y, rect.w, feed_h);
-        emit.rrect(feed_rect, 8.0, BG_CARD, Some(BORDER_SUBTLE), 1.0);
+        emit.card(
+            feed_rect,
+            tokens.radius_well_dp,
+            tokens.surface_well,
+            tokens,
+        );
         emit.push_clip(ClipShape::RoundedRect {
             rect: feed_rect,
-            radius_dp: 8.0,
+            radius_dp: tokens.radius_well_dp,
         });
 
-        let mut row_y = feed_rect.y + 6.0 - state.feed_scroll_dp;
-        for entry in rec.activity.iter().rev().take(12) {
+        let total_rows = rec.activity.len().min(12);
+        let max_scroll = ((total_rows as f32) * 24.0 + 12.0 - feed_rect.h).max(0.0);
+        let scroll_dp = state.feed_scroll_dp.clamp(0.0, max_scroll);
+        let mut row_y = feed_rect.y + 6.0 - scroll_dp;
+        for (idx, entry) in rec.activity.iter().rev().take(12).enumerate() {
             if row_y > feed_rect.bottom() {
                 break;
             }
             let (tag, col) = match &entry.kind {
-                ActivityKind::Prompt => ("YOU", ACCENT_CYAN),
+                ActivityKind::Prompt => ("YOU", tokens.accent_primary_text),
                 ActivityKind::Tool { name, failed, .. } => (
                     name.as_str(),
-                    if *failed { ACCENT_RED } else { ACCENT_EMERALD },
+                    if *failed {
+                        tokens.error_text
+                    } else {
+                        tokens.success_text
+                    },
                 ),
-                ActivityKind::AssistantReply => ("BOT", ACCENT_PURPLE),
-                ActivityKind::Subagent { role, .. } => (role.as_str(), ACCENT_CYAN),
-                ActivityKind::PermissionAlert { .. } => ("PERM", ACCENT_RED),
-                ActivityKind::QuestionPrompt { .. } => ("ASK", ACCENT_AMBER),
-                ActivityKind::Error => ("ERR", ACCENT_RED),
+                ActivityKind::AssistantReply => ("BOT", tokens.accent_tertiary_text),
+                ActivityKind::Subagent { role, .. } => {
+                    (role.as_str(), tokens.accent_secondary_text)
+                }
+                ActivityKind::PermissionAlert { .. } => ("PERM", tokens.error_text),
+                ActivityKind::QuestionPrompt { .. } => ("ASK", tokens.warning),
+                ActivityKind::Error => ("ERR", tokens.error_text),
             };
-            let row = Rect::new(feed_rect.x + 8.0, row_y, feed_rect.w - 16.0, 22.0);
+            let row = Rect::new(feed_rect.x + 8.0, row_y, feed_rect.w - 20.0, 24.0);
+            if idx > 0 && tokens.border_card.is_some() {
+                emit.rrect(
+                    Rect::new(row.x, row.y, row.w, 1.0),
+                    0.0,
+                    tokens.divider,
+                    None,
+                    0.0,
+                );
+            }
+            let badge_r = Rect::new(row.x, row.y + 4.0, 48.0, 16.0);
             emit.rrect(
-                Rect::new(row.x, row.y + 3.0, 48.0, 16.0),
-                4.0,
-                ColorRgba::new(col.r, col.g, col.b, 48),
+                badge_r,
+                tokens.radius_tag_dp,
+                col.with_alpha(tokens.feed_tag_alpha),
                 None,
                 0.0,
             );
             emit.text(
                 "feed.tag",
                 tag,
-                Rect::new(row.x + 2.0, row.y + 3.0, 44.0, 16.0),
-                FontFamily::UiMono,
+                Rect::new(badge_r.x + 2.0, badge_r.y + 1.0, badge_r.w - 4.0, 16.0),
+                tokens.font_mono,
                 9.5,
                 600,
                 col,
@@ -1496,11 +1983,11 @@ fn build_tab_notchi(
             emit.text(
                 "feed.summary",
                 &entry.summary,
-                Rect::new(row.x + 56.0, row.y + 2.0, row.w - 58.0, 18.0),
-                FontFamily::UiSans,
+                Rect::new(row.x + 56.0, row.y + 3.0, row.w - 58.0, 18.0),
+                tokens.font_body,
                 11.0,
                 400,
-                TEXT_PRIMARY,
+                tokens.text_primary,
                 TextAlign::Left,
                 true,
             );
@@ -1522,33 +2009,50 @@ fn build_tab_notchi(
                 "feed.empty",
                 "Waiting for agent activity…",
                 feed_rect,
-                FontFamily::UiSans,
+                tokens.font_body,
                 11.5,
                 400,
-                TEXT_DIM,
+                tokens.text_dim,
                 TextAlign::Center,
                 false,
             );
         }
+        if max_scroll > 0.5 {
+            let track_h = (feed_rect.h - 12.0).max(16.0);
+            let thumb_h = ((feed_rect.h / (feed_rect.h + max_scroll)) * track_h).max(18.0);
+            let thumb_y = feed_rect.y + 6.0 + (scroll_dp / max_scroll) * (track_h - thumb_h);
+            emit.rrect(
+                Rect::new(feed_rect.right() - 6.0, thumb_y, 3.0, thumb_h),
+                1.5,
+                tokens.outline_interactive,
+                None,
+                0.0,
+            );
+        }
         emit.pop_clip();
     } else {
-        let empty = Rect::new(rect.x, y + 12.0, rect.w, 80.0);
-        emit.rrect(empty, 10.0, BG_CARD, Some(BORDER_SUBTLE), 1.0);
+        let empty = Rect::new(rect.x, y + 12.0, rect.w, 84.0);
+        emit.card(empty, tokens.radius_card_dp, tokens.surface_well, tokens);
         emit.text(
             "notchi.no_sessions",
             "No active Antigravity or OpenCode sessions yet",
             empty,
-            FontFamily::UiSans,
-            12.0,
+            tokens.font_display,
+            12.5,
             500,
-            TEXT_MUTED,
+            tokens.text_muted,
             TextAlign::Center,
             false,
         );
     }
 
-    // 5. Mini usage footer.
-    let footer = Rect::new(rect.x, rect.bottom() - 24.0, rect.w, 22.0);
+    // 5. Mini usage footer (>= 24 dp tall).
+    let footer = Rect::new(
+        rect.x,
+        rect.bottom() - MIN_HIT_TARGET_DP,
+        rect.w,
+        MIN_HIT_TARGET_DP,
+    );
     let oc_rollup = notchi_protocol::CostRollup::compute_rollup(
         &state.usage_records,
         &state.pricing,
@@ -1563,18 +2067,64 @@ fn build_tab_notchi(
         "Today · OpenCode — · Antigravity Tokens N/A".to_owned()
     };
     emit.button(
+        tokens,
         footer,
         &footer_txt,
-        BG_CARD,
-        Some(BORDER_SUBTLE),
-        TEXT_MUTED,
+        tokens.surface_card,
+        tokens.border_card,
+        tokens.border_card_width_dp,
+        tokens.text_muted,
         10.5,
+        tokens.radius_button_dp,
+        false,
         UiAction::SwitchTab(ActiveTab::Usage),
     );
+
+    // Topmost overlay layer: color swatch popover never occluded by banner/feed.
+    if let Some((pop, key)) = deferred_color_popover {
+        mask_shapes.push(ClipShape::RoundedRect {
+            rect: pop,
+            radius_dp: tokens.radius_well_dp.min(10.0),
+        });
+        emit.rrect(
+            pop,
+            tokens.radius_well_dp.min(10.0),
+            tokens.surface_elevated,
+            Some(tokens.outline_interactive),
+            1.0,
+        );
+        for (slot, ramp) in HUE_RAMPS.iter().enumerate() {
+            let c = ramp[1];
+            let sw_hit = Rect::new(
+                pop.x + 4.0 + (slot as f32) * 24.0,
+                pop.y + 4.0,
+                MIN_HIT_TARGET_DP,
+                MIN_HIT_TARGET_DP,
+            );
+            let sw_vis = Rect::new(sw_hit.x + 5.0, sw_hit.y + 5.0, 14.0, 14.0);
+            emit.rrect(
+                sw_vis,
+                7.0,
+                ColorRgba::new(c[0], c[1], c[2], 255),
+                None,
+                0.0,
+            );
+            emit.zone(
+                sw_hit,
+                format!("swatch.{slot}"),
+                CursorKind::Pointer,
+                UiAction::SetSessionColor {
+                    key: key.clone(),
+                    hue_slot: slot as u8,
+                },
+            );
+        }
+    }
 }
 
 fn build_tab_lyrics(
     emit: &mut SceneEmitter,
+    tokens: &ThemeTokens,
     state: &AppState,
     measurer: &dyn TextMeasurer,
     rect: Rect,
@@ -1585,30 +2135,45 @@ fn build_tab_lyrics(
     let right_x = divider_x + 12.0;
     let right_w = (rect.right() - right_x).max(160.0);
 
+    // Subtle left pane well (borderless tonal in Google M3, hairline in Anthropic).
+    let left_well = Rect::new(rect.x - 4.0, rect.y, left_w + 8.0, rect.h);
+    emit.card(
+        left_well,
+        tokens.radius_well_dp,
+        tokens.surface_well,
+        tokens,
+    );
+
     // Left Pane: 16:9 MV vs 1:1 album art detection.
     let is_wide = state.active_lyric.metadata.is_wide_art;
     let (art_rect, fit_mode, src_crop) =
-        layout_media_artwork(is_wide, rect.x, rect.y + 4.0, left_w);
+        layout_media_artwork(is_wide, rect.x + 2.0, rect.y + 6.0, left_w - 4.0);
     if let Some(ref key) = state.media.as_ref().and_then(|m| m.art_image_key.clone()) {
         emit.primitives.push(ScenePrimitive::ImageBlit(ImageBlit {
             image_key: key.clone(),
             dest: art_rect,
             src_crop,
             fit: fit_mode,
-            corner_radius_dp: 10.0,
+            corner_radius_dp: tokens.radius_art_dp,
             rotation_deg: 0.0,
             opacity: 1.0,
         }));
     } else {
-        emit.rrect(art_rect, 10.0, BG_CARD, Some(BORDER_SUBTLE), 1.0);
+        emit.rrect(
+            art_rect,
+            tokens.radius_art_dp,
+            tokens.surface_card,
+            Some(tokens.divider),
+            1.0,
+        );
         emit.text(
             "lyrics.art_placeholder",
             if is_wide { "16:9 MV" } else { "1:1 ART" },
             art_rect,
-            FontFamily::UiMono,
+            tokens.font_mono,
             10.5,
             600,
-            TEXT_DIM,
+            tokens.text_dim,
             TextAlign::Center,
             false,
         );
@@ -1616,16 +2181,16 @@ fn build_tab_lyrics(
 
     let (title_rect, artist_rect, badges_y) = if is_wide {
         (
-            Rect::new(rect.x, art_rect.bottom() + 8.0, left_w, 22.0),
-            Rect::new(rect.x, art_rect.bottom() + 30.0, left_w, 18.0),
+            Rect::new(rect.x + 2.0, art_rect.bottom() + 6.0, left_w - 4.0, 24.0),
+            Rect::new(rect.x + 2.0, art_rect.bottom() + 30.0, left_w - 4.0, 18.0),
             art_rect.bottom() + 52.0,
         )
     } else {
         let tx = art_rect.right() + 10.0;
-        let tw = (left_w - 98.0).max(80.0);
+        let tw = (left_w - 102.0).max(80.0);
         (
-            Rect::new(tx, rect.y + 18.0, tw, 24.0),
-            Rect::new(tx, rect.y + 44.0, tw, 20.0),
+            Rect::new(tx, rect.y + 18.0, tw, 26.0),
+            Rect::new(tx, rect.y + 46.0, tw, 20.0),
             art_rect.bottom() + 12.0,
         )
     };
@@ -1637,67 +2202,80 @@ fn build_tab_lyrics(
         .media
         .as_ref()
         .map_or("Open YouTube or media app", |m| m.artist.as_str());
-    emit.text(
+    emit.text_lh(
         "lyrics.title",
         title,
         title_rect,
-        FontFamily::UiSans,
-        13.5,
+        tokens.font_display,
+        14.5,
         700,
-        TEXT_PRIMARY,
+        tokens.line_height_display,
+        tokens.text_primary,
         TextAlign::Left,
         true,
     );
-    emit.text(
+    emit.text_lh(
         "lyrics.artist",
         artist,
         artist_rect,
-        FontFamily::UiSans,
+        tokens.font_body,
         11.5,
         400,
-        TEXT_MUTED,
+        tokens.line_height_body,
+        tokens.text_muted,
         TextAlign::Left,
         true,
     );
 
     // Badges row: Source badge + conditional MV +Xs SponsorBlock badge (HIDDEN when 0.0!).
-    let mut bx = rect.x;
+    let mut bx = rect.x + 2.0;
     let src_label = match state.active_lyric.metadata.source {
         LyricSource::YouTubeCaptions => "YT Captions",
         other => other.badge_label(),
     };
-    let src_rect = Rect::new(bx, badges_y, 76.0, 18.0);
-    emit.rrect(src_rect, 5.0, BG_CHIP, Some(BORDER_SUBTLE), 1.0);
-    emit.text(
+    let src_rect = Rect::new(bx, badges_y, 78.0, 24.0);
+    emit.rrect(
+        src_rect,
+        tokens.radius_tag_dp,
+        tokens.surface_chip,
+        Some(tokens.divider),
+        1.0,
+    );
+    emit.text_lh(
         "lyrics.source_badge",
         src_label,
-        src_rect,
-        FontFamily::UiMono,
+        Rect::new(src_rect.x + 2.0, src_rect.y + 5.0, src_rect.w - 4.0, 16.0),
+        tokens.font_mono,
         9.5,
         600,
-        ACCENT_CYAN,
+        tokens.line_height_body,
+        tokens.accent_secondary_text,
         TextAlign::Center,
         false,
     );
-    bx += 82.0;
+    bx += 84.0;
 
     if state.show_mv_badge() {
         let mv_s = state.active_lyric.metadata.offtopic_total_s;
         let mv_label = format!("MV +{mv_s:.1}s");
-        let mv_rect = Rect::new(bx, badges_y, 74.0, 18.0);
+        let mv_rect = Rect::new(bx, badges_y, 76.0, MIN_HIT_TARGET_DP);
         emit.button(
+            tokens,
             mv_rect,
             &mv_label,
-            ColorRgba::new(16, 185, 129, 60),
-            Some(ACCENT_EMERALD),
-            ACCENT_EMERALD,
+            tokens.success_container,
+            Some(tokens.success),
+            1.0,
+            tokens.success_text,
             9.5,
+            tokens.radius_chip_dp.min(mv_rect.h * 0.5),
+            false,
             UiAction::ToggleSponsorBlockBypass,
         );
     }
 
-    // Seekable progress bar.
-    let prog_y = badges_y + 32.0;
+    // Seekable progress bar (>= 24 dp hit height centered on 4 dp track).
+    let prog_y = badges_y + 34.0;
     let dur = state.media.as_ref().map_or(0.0, |m| m.duration_s);
     let pos = state.media.as_ref().map_or(0.0, |m| m.position_s);
     let ratio = if dur > 0.0 {
@@ -1705,149 +2283,182 @@ fn build_tab_lyrics(
     } else {
         0.0
     };
-    let track_rect = Rect::new(rect.x, prog_y, left_w, 4.0);
+    let bar_w = left_w - 4.0;
+    let track_rect = Rect::new(rect.x + 2.0, prog_y, bar_w, 4.0);
+    emit.rrect(track_rect, 2.0, tokens.surface_chip, None, 0.0);
     emit.rrect(
-        track_rect,
+        Rect::new(track_rect.x, prog_y, bar_w * ratio, 4.0),
         2.0,
-        ColorRgba::new(255, 255, 255, 42),
-        None,
-        0.0,
-    );
-    emit.rrect(
-        Rect::new(rect.x, prog_y, left_w * ratio, 4.0),
-        2.0,
-        ACCENT_CYAN,
+        tokens.accent_primary,
         None,
         0.0,
     );
     emit.zone(
-        Rect::new(rect.x, prog_y - 5.0, left_w, 14.0),
+        Rect::new(track_rect.x, prog_y - 10.0, bar_w, MIN_HIT_TARGET_DP),
         "lyrics.seek_bar",
         CursorKind::ResizeHorizontal,
         UiAction::SeekSeconds((dur * 0.5).max(0.0)),
     );
-    emit.text(
+    emit.text_lh(
         "lyrics.pos_time",
         fmt_mmss(pos),
-        Rect::new(rect.x, prog_y + 7.0, 56.0, 16.0),
-        FontFamily::UiMono,
+        Rect::new(track_rect.x, prog_y + 7.0, 56.0, 16.0),
+        tokens.font_mono,
         10.0,
         500,
-        TEXT_MUTED,
+        tokens.line_height_body,
+        tokens.text_muted,
         TextAlign::Left,
         false,
     );
-    emit.text(
+    emit.text_lh(
         "lyrics.dur_time",
         format!("-{}", fmt_mmss((dur - pos).max(0.0))),
-        Rect::new(rect.x + left_w - 60.0, prog_y + 7.0, 60.0, 16.0),
-        FontFamily::UiMono,
+        Rect::new(track_rect.right() - 60.0, prog_y + 7.0, 60.0, 16.0),
+        tokens.font_mono,
         10.0,
         500,
-        TEXT_MUTED,
+        tokens.line_height_body,
+        tokens.text_muted,
         TextAlign::Right,
         false,
     );
 
     // Transport buttons + Focus Browser.
-    let tr_y = prog_y + 30.0;
+    let tr_y = prog_y + 28.0;
     emit.button(
-        Rect::new(rect.x, tr_y, 38.0, 26.0),
+        tokens,
+        Rect::new(rect.x + 2.0, tr_y, 38.0, 26.0),
         "Prev",
-        BG_CHIP,
-        Some(BORDER_SUBTLE),
-        TEXT_PRIMARY,
-        10.5,
+        tokens.surface_chip,
+        tokens.border_card,
+        tokens.border_card_width_dp,
+        tokens.text_primary,
+        10.0,
+        tokens.radius_button_dp,
+        false,
         UiAction::MediaCommand(MediaCommand::Prev),
     );
     let playing = state.media.as_ref().is_some_and(|m| m.is_playing);
     emit.button(
+        tokens,
         Rect::new(rect.x + 44.0, tr_y, 58.0, 26.0),
         if playing { "Pause" } else { "Play" },
-        BG_CHIP_ACTIVE,
+        tokens.accent_primary,
         None,
-        BG_NOTCH,
-        11.0,
+        0.0,
+        tokens.on_accent_primary,
+        10.5,
+        tokens.radius_pill_button_dp,
+        false,
         UiAction::MediaCommand(MediaCommand::PlayPause),
     );
     emit.button(
-        Rect::new(rect.x + 108.0, tr_y, 38.0, 26.0),
+        tokens,
+        Rect::new(rect.x + 106.0, tr_y, 38.0, 26.0),
         "Next",
-        BG_CHIP,
-        Some(BORDER_SUBTLE),
-        TEXT_PRIMARY,
-        10.5,
+        tokens.surface_chip,
+        tokens.border_card,
+        tokens.border_card_width_dp,
+        tokens.text_primary,
+        10.0,
+        tokens.radius_button_dp,
+        false,
         UiAction::MediaCommand(MediaCommand::Next),
     );
     emit.button(
-        Rect::new(rect.x + 154.0, tr_y, 98.0, 26.0),
+        tokens,
+        Rect::new(rect.x + 148.0, tr_y, 100.0, 26.0),
         "Focus Browser",
-        BG_CHIP,
-        Some(BORDER_SUBTLE),
-        TEXT_PRIMARY,
+        tokens.surface_chip,
+        tokens.border_card,
+        tokens.border_card_width_dp,
+        tokens.text_primary,
         10.0,
+        tokens.radius_button_dp,
+        false,
         UiAction::FocusBrowser,
     );
 
-    // Sync offset controls: +-0.5s primary + +-0.1s fine + reset pill.
-    let off_y = tr_y + 38.0;
+    // Sync offset controls: +-0.5s primary + +-0.1s fine + reset pill (24 dp tall).
+    let off_y = tr_y + 34.0;
     let total_ds = state
         .settings
         .track_offset_ds
         .saturating_add(state.settings.global_offset_ds);
     let sign = if total_ds >= 0 { "+" } else { "" };
     emit.button(
-        Rect::new(rect.x, off_y, 44.0, 24.0),
+        tokens,
+        Rect::new(rect.x + 2.0, off_y, 44.0, MIN_HIT_TARGET_DP),
         "-0.5s",
-        BG_CHIP,
-        Some(BORDER_SUBTLE),
-        TEXT_PRIMARY,
-        10.0,
+        tokens.surface_chip,
+        tokens.border_card,
+        tokens.border_card_width_dp,
+        tokens.text_primary,
+        9.5,
+        tokens.radius_button_dp,
+        false,
         UiAction::AdjustOffsetDs {
             track: true,
             delta_ds: -5,
         },
     );
     emit.button(
-        Rect::new(rect.x + 48.0, off_y, 34.0, 24.0),
+        tokens,
+        Rect::new(rect.x + 50.0, off_y, 34.0, MIN_HIT_TARGET_DP),
         "-0.1",
-        BG_CHIP,
-        Some(BORDER_SUBTLE),
-        TEXT_MUTED,
+        tokens.surface_chip,
+        tokens.border_card,
+        tokens.border_card_width_dp,
+        tokens.text_muted,
         9.5,
+        tokens.radius_button_dp,
+        false,
         UiAction::AdjustOffsetDs {
             track: true,
             delta_ds: -1,
         },
     );
     emit.button(
-        Rect::new(rect.x + 86.0, off_y, 78.0, 24.0),
+        tokens,
+        Rect::new(rect.x + 88.0, off_y, 74.0, MIN_HIT_TARGET_DP),
         &format!("{sign}{:.1}s", total_ds as f32 / 10.0),
-        BG_CARD,
-        Some(BORDER_SUBTLE),
-        ACCENT_CYAN,
-        10.5,
+        tokens.accent_primary_container,
+        Some(tokens.outline_interactive),
+        1.0,
+        tokens.on_accent_primary_container,
+        10.0,
+        tokens.radius_chip_dp.min(MIN_HIT_TARGET_DP * 0.5),
+        false,
         UiAction::ResetTrackOffset,
     );
     emit.button(
-        Rect::new(rect.x + 168.0, off_y, 34.0, 24.0),
+        tokens,
+        Rect::new(rect.x + 166.0, off_y, 34.0, MIN_HIT_TARGET_DP),
         "+0.1",
-        BG_CHIP,
-        Some(BORDER_SUBTLE),
-        TEXT_MUTED,
+        tokens.surface_chip,
+        tokens.border_card,
+        tokens.border_card_width_dp,
+        tokens.text_muted,
         9.5,
+        tokens.radius_button_dp,
+        false,
         UiAction::AdjustOffsetDs {
             track: true,
             delta_ds: 1,
         },
     );
     emit.button(
-        Rect::new(rect.x + 206.0, off_y, 46.0, 24.0),
+        tokens,
+        Rect::new(rect.x + 204.0, off_y, 44.0, MIN_HIT_TARGET_DP),
         "+0.5s",
-        BG_CHIP,
-        Some(BORDER_SUBTLE),
-        TEXT_PRIMARY,
-        10.0,
+        tokens.surface_chip,
+        tokens.border_card,
+        tokens.border_card_width_dp,
+        tokens.text_primary,
+        9.5,
+        tokens.radius_button_dp,
+        false,
         UiAction::AdjustOffsetDs {
             track: true,
             delta_ds: 5,
@@ -1858,7 +2469,7 @@ fn build_tab_lyrics(
     emit.rrect(
         Rect::new(divider_x, rect.y + 8.0, 1.0, rect.h - 16.0),
         0.0,
-        BORDER_SUBTLE,
+        tokens.divider,
         None,
         0.0,
     );
@@ -1878,52 +2489,71 @@ fn build_tab_lyrics(
             "lyrics.empty",
             msg,
             col_rect,
-            FontFamily::UiSans,
-            13.0,
+            tokens.font_display,
+            13.5,
             500,
-            TEXT_MUTED,
+            tokens.text_muted,
             TextAlign::Center,
             false,
         );
         if !state.lyrics_loading {
             emit.button(
+                tokens,
                 Rect::new(
                     col_rect.x + (col_rect.w - 76.0) * 0.5,
                     col_rect.y + col_rect.h * 0.5 + 22.0,
                     76.0,
-                    24.0,
+                    MIN_HIT_TARGET_DP,
                 ),
                 "Retry",
-                BG_CHIP,
-                Some(BORDER_SUBTLE),
-                TEXT_PRIMARY,
+                tokens.surface_chip,
+                Some(tokens.outline_interactive),
+                1.0,
+                tokens.text_primary,
                 10.5,
+                tokens.radius_button_dp,
+                false,
                 UiAction::RetryLyrics,
             );
         }
     } else {
+        let active_idx = state.active_lyric.line_index.unwrap_or(0);
+        let active_font_dp = 16.0_f32;
+        let inactive_font_dp = 14.0_f32;
+        let active_line_h = active_font_dp * tokens.line_height_lyric_active;
+        let inactive_line_h = inactive_font_dp * tokens.line_height_body;
+
         let heights: Vec<f32> = state
             .lyrics_lines
             .iter()
-            .map(|line| {
+            .enumerate()
+            .map(|(i, line)| {
+                let is_active = i == active_idx;
+                let (fam, sz, wt, lh) = if is_active {
+                    (tokens.font_lyric_active, active_font_dp, 700, active_line_h)
+                } else {
+                    (tokens.font_body, inactive_font_dp, 500, inactive_line_h)
+                };
                 let w = measurer.measure_text_width(
                     fnv1a_64(line.text.as_bytes()),
                     &line.text,
-                    FontFamily::UiSans,
-                    15.0,
-                    600,
+                    fam,
+                    sz,
+                    wt,
                 );
                 let lines = (w / right_w.max(100.0)).ceil().max(1.0);
-                lines * 20.0
+                lines * lh
             })
             .collect();
-        let active_idx = state.active_lyric.line_index.unwrap_or(0);
-        let placements = layout_lyrics_column_rows(
+        let placements = layout_lyrics_column_rows_themed(
             &heights,
             active_idx,
             state.active_lyric.line_progress,
             col_rect.y,
             col_rect.h,
+            active_line_h,
+            tokens.lyric_alpha_near,
+            tokens.lyric_alpha_far,
         );
         for row in placements {
             if row.y_dp + row.height_dp < col_rect.y - 8.0 || row.y_dp > col_rect.bottom() + 8.0 {
@@ -1933,16 +2563,31 @@ fn build_tab_lyrics(
                 continue;
             };
             let line_rect = Rect::new(col_rect.x, row.y_dp, col_rect.w, row.height_dp);
-            let alpha = (row.alpha * 255.0) as u8;
+            let alpha = (row.alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+            let (fam, sz, wt, lh_mult) = if row.is_active {
+                (
+                    tokens.font_lyric_active,
+                    active_font_dp,
+                    700,
+                    tokens.line_height_lyric_active,
+                )
+            } else {
+                (
+                    tokens.font_body,
+                    inactive_font_dp,
+                    500,
+                    tokens.line_height_body,
+                )
+            };
             emit.primitives.push(ScenePrimitive::TextRun(TextRun {
                 text_id: fnv1a_64(line.text.as_bytes()) ^ (row.line_index as u64),
                 text: line.text.clone(),
                 rect: line_rect,
-                font_family: FontFamily::UiSans,
-                font_size_dp: if row.is_active { 15.5 } else { 14.0 },
-                font_weight: if row.is_active { 700 } else { 500 },
-                line_height_mult: 1.25,
-                color: TEXT_PRIMARY.with_alpha(alpha),
+                font_family: fam,
+                font_size_dp: sz,
+                font_weight: wt,
+                line_height_mult: lh_mult,
+                color: tokens.text_primary.with_alpha(alpha),
                 align: TextAlign::Left,
                 ellipsis: false,
                 highlight_span_utf16: if row.is_active {
@@ -1950,7 +2595,7 @@ fn build_tab_lyrics(
                 } else {
                     None
                 },
-                highlight_color: Some(ACCENT_CYAN),
+                highlight_color: Some(tokens.accent_primary),
                 highlight_progress: if row.is_active {
                     state.active_lyric.word_progress
                 } else {
@@ -1969,84 +2614,182 @@ fn build_tab_lyrics(
     emit.pop_clip();
 }
 
-fn build_tab_usage(emit: &mut SceneEmitter, state: &AppState, rect: Rect) {
+fn build_tab_usage(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &AppState, rect: Rect) {
     let mut y = rect.y + 4.0;
 
-    // Provider filter chips.
+    // Provider filter chips (total 198 dp -> 52 dp breathing gap before segmented window bar).
     let mut px = rect.x;
-    for (label, filter) in [
-        ("All", None),
-        ("Antigravity", Some(AgentProvider::Antigravity)),
-        ("OpenCode", Some(AgentProvider::OpenCode)),
+    for (label, filter, w) in [
+        ("All", None, 42.0_f32),
+        ("Antigravity", Some(AgentProvider::Antigravity), 78.0),
+        ("OpenCode", Some(AgentProvider::OpenCode), 70.0),
     ] {
         let active = state.usage_provider_filter == filter;
-        let w = if filter.is_some() { 86.0 } else { 48.0 };
         emit.button(
-            Rect::new(px, y, w, 24.0),
+            tokens,
+            Rect::new(px, y, w, MIN_HIT_TARGET_DP),
             label,
-            if active { BG_CHIP_ACTIVE } else { BG_CHIP },
-            Some(BORDER_SUBTLE),
-            if active { BG_NOTCH } else { TEXT_PRIMARY },
-            10.5,
+            if active {
+                tokens.accent_primary_container
+            } else {
+                tokens.surface_chip
+            },
+            if active {
+                Some(tokens.accent_primary)
+            } else {
+                tokens.border_card
+            },
+            1.0,
+            if active {
+                tokens.on_accent_primary_container
+            } else {
+                tokens.text_primary
+            },
+            10.0,
+            tokens.radius_chip_dp.min(MIN_HIT_TARGET_DP * 0.5),
+            false,
             UiAction::SetUsageProvider(filter),
         );
-        px += w + 6.0;
+        px += w + 4.0;
     }
 
-    // Window selector: Session / Today / 7d / 30d.
-    let mut wx = rect.right() - 206.0;
-    for (label, win) in [
+    // Connected segmented window bar: Session / Today / 7d / 30d.
+    let seg_w = 198.0_f32;
+    let seg_x = rect.right() - seg_w;
+    let seg_rect = Rect::new(seg_x, y, seg_w, MIN_HIT_TARGET_DP);
+    emit.rrect(
+        seg_rect,
+        tokens.radius_nav_capsule_dp,
+        tokens.surface_card,
+        Some(tokens.outline_interactive),
+        1.0,
+    );
+    let win_item_w = (seg_w - 4.0) / 4.0;
+    for (i, (label, win)) in [
         ("Session", notchi_protocol::CostWindow::Session),
         ("Today", notchi_protocol::CostWindow::Today),
         ("7d", notchi_protocol::CostWindow::Days7),
         ("30d", notchi_protocol::CostWindow::Days30),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let active = state.usage_window == win;
-        let w = if label.len() > 5 { 56.0 } else { 46.0 };
-        emit.button(
-            Rect::new(wx, y, w, 24.0),
+        let wx = seg_x + 2.0 + (i as f32) * win_item_w;
+        let item_rect = Rect::new(wx, y, win_item_w, MIN_HIT_TARGET_DP);
+        let vis_rect = Rect::new(wx, y + 2.0, win_item_w, MIN_HIT_TARGET_DP - 4.0);
+        let hovered = emit.is_next_hovered();
+        match tokens.tab_indicator {
+            TabIndicatorStyle::FilledPill => {
+                if active {
+                    emit.rrect(
+                        vis_rect,
+                        (vis_rect.h * 0.5).min(tokens.radius_nav_capsule_dp),
+                        tokens.accent_primary_container,
+                        None,
+                        0.0,
+                    );
+                } else if hovered {
+                    emit.rrect(
+                        vis_rect,
+                        (vis_rect.h * 0.5).min(tokens.radius_nav_capsule_dp),
+                        tokens.surface_hover_overlay,
+                        None,
+                        0.0,
+                    );
+                }
+            }
+            TabIndicatorStyle::BottomUnderline => {
+                if i > 0 {
+                    emit.rrect(
+                        Rect::new(wx, y + 4.0, 1.0, MIN_HIT_TARGET_DP - 8.0),
+                        0.0,
+                        tokens.divider,
+                        None,
+                        0.0,
+                    );
+                }
+                if hovered && !active {
+                    emit.rrect(
+                        vis_rect,
+                        tokens.radius_tag_dp,
+                        tokens.surface_hover_overlay,
+                        None,
+                        0.0,
+                    );
+                }
+                if active {
+                    emit.rrect(
+                        Rect::new(wx + 6.0, item_rect.bottom() - 2.5, win_item_w - 12.0, 2.0),
+                        1.0,
+                        tokens.accent_primary,
+                        None,
+                        0.0,
+                    );
+                }
+            }
+        }
+        emit.text_lh(
             label,
-            if active { BG_CHIP_ACTIVE } else { BG_CHIP },
-            Some(BORDER_SUBTLE),
-            if active { BG_NOTCH } else { TEXT_PRIMARY },
-            10.0,
+            label,
+            Rect::new(wx + 2.0, y + 5.0, (win_item_w - 4.0).max(0.0), 16.0),
+            tokens.font_body,
+            9.5,
+            if active { 700 } else { 500 },
+            tokens.line_height_body,
+            if active {
+                match tokens.tab_indicator {
+                    TabIndicatorStyle::FilledPill => tokens.on_accent_primary_container,
+                    TabIndicatorStyle::BottomUnderline => tokens.text_primary,
+                }
+            } else {
+                tokens.text_muted
+            },
+            TextAlign::Center,
+            false,
+        );
+        emit.zone(
+            item_rect,
+            label,
+            CursorKind::Pointer,
             UiAction::SetUsageWindow(win),
         );
-        wx += w + 4.0;
     }
-    y += 34.0;
+    y += 32.0;
 
     let rollup = state.compute_usage_rollup(state.now_epoch_ms);
     let ag_mode = state.usage_provider_filter == Some(AgentProvider::Antigravity)
         || (rollup.activity_only && state.usage_provider_filter != Some(AgentProvider::OpenCode));
 
-    // Summary hero card.
-    let hero = Rect::new(rect.x, y, rect.w, 60.0);
-    emit.rrect(hero, 10.0, BG_CARD, Some(BORDER_SUBTLE), 1.0);
+    // Summary hero card (72 dp tall to hold 22 dp Cambria/UiSansDisplay w/ vi-VN headroom!).
+    let hero = Rect::new(rect.x, y, rect.w, 72.0);
+    emit.card(hero, tokens.radius_card_dp, tokens.surface_card, tokens);
     if ag_mode {
         // Honest Antigravity label — NEVER "$0.00"!
-        emit.text(
+        emit.text_lh(
             "usage.ag_label",
             ANTIGRAVITY_USAGE_LABEL,
-            Rect::new(hero.x + 14.0, hero.y + 10.0, hero.w - 28.0, 22.0),
-            FontFamily::UiSans,
-            13.5,
+            Rect::new(hero.x + 14.0, hero.y + 12.0, hero.w - 28.0, 28.0),
+            tokens.font_hero,
+            15.5,
             700,
-            ACCENT_CYAN,
+            tokens.line_height_display,
+            tokens.accent_primary_text,
             TextAlign::Left,
             true,
         );
-        emit.text(
+        emit.text_lh(
             "usage.ag_counts",
             format!(
                 "{} sessions  ·  {} tool calls  ·  token telemetry unavailable",
                 rollup.session_count, rollup.total_tool_calls
             ),
-            Rect::new(hero.x + 14.0, hero.y + 34.0, hero.w - 28.0, 18.0),
-            FontFamily::UiSans,
+            Rect::new(hero.x + 14.0, hero.y + 44.0, hero.w - 28.0, 20.0),
+            tokens.font_body,
             10.5,
             400,
-            TEXT_MUTED,
+            tokens.line_height_body,
+            tokens.text_muted,
             TextAlign::Left,
             true,
         );
@@ -2054,18 +2797,19 @@ fn build_tab_usage(emit: &mut SceneEmitter, state: &AppState, rect: Rect) {
         let usd_label = rollup
             .total_cost_usd
             .map_or_else(|| "—".to_owned(), |u| format!("${u:.2}"));
-        emit.text(
+        emit.text_lh(
             "usage.oc_cost",
             format!("OpenCode Spend: {usd_label}"),
-            Rect::new(hero.x + 14.0, hero.y + 10.0, hero.w - 28.0, 22.0),
-            FontFamily::UiSans,
-            14.0,
+            Rect::new(hero.x + 14.0, hero.y + 8.0, hero.w - 28.0, 34.0),
+            tokens.font_hero,
+            22.0,
             700,
-            ACCENT_EMERALD,
+            tokens.line_height_display,
+            tokens.text_primary,
             TextAlign::Left,
             true,
         );
-        emit.text(
+        emit.text_lh(
             "usage.oc_tokens",
             format!(
                 "{} tokens  ·  in {}  out {}  cache {}  ·  {} sessions",
@@ -2075,117 +2819,148 @@ fn build_tab_usage(emit: &mut SceneEmitter, state: &AppState, rect: Rect) {
                 rollup.total_cache_read_tokens + rollup.total_cache_write_tokens,
                 rollup.session_count
             ),
-            Rect::new(hero.x + 14.0, hero.y + 34.0, hero.w - 28.0, 18.0),
-            FontFamily::UiMono,
+            Rect::new(hero.x + 14.0, hero.y + 44.0, hero.w - 28.0, 20.0),
+            tokens.font_mono,
             9.5,
             500,
-            TEXT_MUTED,
+            tokens.line_height_body,
+            tokens.text_muted,
             TextAlign::Left,
             true,
         );
     }
-    y += 70.0;
+    y += 80.0;
 
-    // Stacked token bar chart (110 dp) or Activity bar chart.
-    let chart = Rect::new(rect.x, y, rect.w, 106.0);
-    emit.rrect(chart, 10.0, BG_CARD, Some(BORDER_SUBTLE), 1.0);
+    // Stacked token bar chart (94 dp) or Activity bar chart.
+    let chart = Rect::new(rect.x, y, rect.w, 94.0);
+    emit.card(chart, tokens.radius_card_dp, tokens.surface_card, tokens);
     let inner_x = chart.x + 14.0;
     let inner_w = chart.w - 28.0;
     if ag_mode {
         let frac = ((rollup.total_tool_calls as f32) / 100.0).clamp(0.05, 1.0);
         emit.rrect(
-            Rect::new(inner_x, chart.y + 38.0, inner_w, 24.0),
-            6.0,
-            BG_CHIP,
+            Rect::new(inner_x, chart.y + 34.0, inner_w, 22.0),
+            tokens.chart_segment_radius_dp.max(4.0),
+            tokens.surface_chip,
             None,
             0.0,
         );
         emit.rrect(
-            Rect::new(inner_x, chart.y + 38.0, inner_w * frac, 24.0),
-            6.0,
-            ACCENT_CYAN,
+            Rect::new(inner_x, chart.y + 34.0, inner_w * frac, 22.0),
+            tokens.chart_segment_radius_dp.max(4.0),
+            tokens.accent_primary,
             None,
             0.0,
         );
-        emit.text(
+        emit.text_lh(
             "usage.ag_bar_caption",
             format!("Tool Activity ({} calls)", rollup.total_tool_calls),
-            Rect::new(inner_x, chart.y + 14.0, inner_w, 18.0),
-            FontFamily::UiSans,
+            Rect::new(inner_x, chart.y + 12.0, inner_w, 18.0),
+            tokens.font_body,
             10.5,
             600,
-            TEXT_PRIMARY,
+            tokens.line_height_body,
+            tokens.text_primary,
             TextAlign::Left,
             false,
         );
     } else {
         let total = rollup.total_tokens().max(1) as f32;
         let buckets = [
-            (rollup.total_input_tokens as f32, ACCENT_CYAN, "Input"),
-            (rollup.total_output_tokens as f32, ACCENT_EMERALD, "Output"),
+            (
+                rollup.total_input_tokens as f32,
+                tokens.chart_input,
+                "Input",
+            ),
+            (
+                rollup.total_output_tokens as f32,
+                tokens.chart_output,
+                "Output",
+            ),
             (
                 rollup.total_cache_read_tokens as f32,
-                ACCENT_PURPLE,
+                tokens.chart_cache_read,
                 "Cache R",
             ),
             (
                 rollup.total_cache_write_tokens as f32,
-                ACCENT_AMBER,
+                tokens.chart_cache_write,
                 "Cache W",
             ),
         ];
-        emit.text(
+        emit.text_lh(
             "usage.stack_caption",
             "Token Breakdown (stacked)",
-            Rect::new(inner_x, chart.y + 12.0, inner_w, 18.0),
-            FontFamily::UiSans,
+            Rect::new(inner_x, chart.y + 10.0, inner_w, 18.0),
+            tokens.font_body,
             10.5,
             600,
-            TEXT_PRIMARY,
+            tokens.line_height_body,
+            tokens.text_primary,
             TextAlign::Left,
             false,
         );
+        let non_empty = buckets.iter().filter(|(v, _, _)| *v > 0.0).count();
+        let total_gap = tokens.chart_segment_gap_dp * non_empty.saturating_sub(1) as f32;
+        let usable_bar_w = (inner_w - total_gap).max(1.0);
         let mut bx = inner_x;
+        let mut drawn = 0usize;
         for (val, col, _) in buckets {
             let bw = if rollup.total_tokens() == 0 {
                 0.0
             } else {
-                (val / total) * inner_w
+                (val / total) * usable_bar_w
             };
             if bw > 1.0 {
-                emit.rrect(Rect::new(bx, chart.y + 38.0, bw, 22.0), 3.0, col, None, 0.0);
+                if drawn > 0 {
+                    bx += tokens.chart_segment_gap_dp;
+                }
+                emit.rrect(
+                    Rect::new(bx, chart.y + 34.0, bw, 22.0),
+                    tokens.chart_segment_radius_dp,
+                    col,
+                    None,
+                    0.0,
+                );
                 bx += bw;
+                drawn += 1;
             }
         }
         let mut lx = inner_x;
         for (_, col, name) in buckets {
-            emit.rrect(Rect::new(lx, chart.y + 74.0, 8.0, 8.0), 2.0, col, None, 0.0);
-            emit.text(
+            emit.rrect(Rect::new(lx, chart.y + 68.0, 8.0, 8.0), 2.0, col, None, 0.0);
+            emit.text_lh(
                 "usage.legend",
                 name,
-                Rect::new(lx + 12.0, chart.y + 70.0, 68.0, 16.0),
-                FontFamily::UiSans,
+                Rect::new(lx + 12.0, chart.y + 64.0, 68.0, 16.0),
+                tokens.font_body,
                 9.5,
                 500,
-                TEXT_MUTED,
+                tokens.line_height_body,
+                tokens.text_muted,
                 TextAlign::Left,
                 false,
             );
-            lx += 88.0;
+            lx += 92.0;
         }
     }
-    y += 116.0;
+    y += 102.0;
 
     // Pace bar with elapsed tick mark.
     let pace_rect = Rect::new(rect.x, y, rect.w, 34.0);
-    emit.rrect(pace_rect, 8.0, BG_CARD, Some(BORDER_SUBTLE), 1.0);
+    emit.card(
+        pace_rect,
+        tokens.radius_well_dp,
+        tokens.surface_well,
+        tokens,
+    );
     let pace_bar = Rect::new(
         pace_rect.x + 12.0,
-        pace_rect.y + 18.0,
+        pace_rect.y + 20.0,
         pace_rect.w - 24.0,
         6.0,
     );
-    emit.rrect(pace_bar, 3.0, BG_CHIP, None, 0.0);
+    emit.rrect(pace_bar, 3.0, tokens.surface_chip, None, 0.0);
     let ratio = state.collapsed_usage_ratio(state.now_epoch_ms);
     let pace_ratio = rollup.usage_pace_ratio(state.usage_budget_usd, state.usage_elapsed_fraction);
     emit.rrect(
@@ -2197,9 +2972,9 @@ fn build_tab_usage(emit: &mut SceneEmitter, state: &AppState, rect: Rect) {
         ),
         3.0,
         if ratio >= 0.90 {
-            ACCENT_RED
+            tokens.error
         } else {
-            ACCENT_EMERALD
+            tokens.success
         },
         None,
         0.0,
@@ -2208,7 +2983,7 @@ fn build_tab_usage(emit: &mut SceneEmitter, state: &AppState, rect: Rect) {
     emit.rrect(
         Rect::new(tick_x, pace_bar.y - 3.0, 2.0, 12.0),
         1.0,
-        ACCENT_WHITE,
+        tokens.text_primary,
         None,
         0.0,
     );
@@ -2217,19 +2992,20 @@ fn build_tab_usage(emit: &mut SceneEmitter, state: &AppState, rect: Rect) {
         Some(r) => format!("Pace: {r:.2}x · Above pace"),
         None => "Local usage only · no cap".to_owned(),
     };
-    emit.text(
+    emit.text_lh(
         "usage.pace",
         pace_label,
         Rect::new(
             pace_rect.x + 12.0,
             pace_rect.y + 3.0,
             pace_rect.w - 24.0,
-            14.0,
+            15.0,
         ),
-        FontFamily::UiSans,
+        tokens.font_body,
         9.5,
         600,
-        TEXT_MUTED,
+        tokens.line_height_body,
+        tokens.text_muted,
         TextAlign::Left,
         true,
     );
@@ -2238,57 +3014,69 @@ fn build_tab_usage(emit: &mut SceneEmitter, state: &AppState, rect: Rect) {
     // Top-5 model breakdown table.
     let tbl_h = (rect.bottom() - y).max(28.0);
     let tbl = Rect::new(rect.x, y, rect.w, tbl_h);
-    emit.rrect(tbl, 8.0, BG_CARD, Some(BORDER_SUBTLE), 1.0);
+    emit.card(tbl, tokens.radius_well_dp, tokens.surface_well, tokens);
     emit.push_clip(ClipShape::RoundedRect {
         rect: tbl,
-        radius_dp: 8.0,
+        radius_dp: tokens.radius_well_dp,
     });
-    let mut ry = tbl.y + 6.0;
-    for model in rollup.by_model.iter().take(5) {
-        emit.text(
+    let mut ry = tbl.y + 5.0;
+    for (idx, model) in rollup.by_model.iter().take(5).enumerate() {
+        if idx > 0 {
+            emit.rrect(
+                Rect::new(tbl.x + 10.0, ry - 1.0, tbl.w - 20.0, 1.0),
+                0.0,
+                tokens.divider,
+                None,
+                0.0,
+            );
+        }
+        emit.text_lh(
             "usage.model_name",
             &model.model,
             Rect::new(tbl.x + 12.0, ry, 210.0, 16.0),
-            FontFamily::UiMono,
+            tokens.font_mono,
             10.0,
             600,
-            TEXT_PRIMARY,
+            tokens.line_height_body,
+            tokens.text_primary,
             TextAlign::Left,
             true,
         );
-        emit.text(
+        emit.text_lh(
             "usage.model_tok",
             format!("{} tok", model.total_tokens()),
             Rect::new(tbl.x + 230.0, ry, 100.0, 16.0),
-            FontFamily::UiMono,
+            tokens.font_mono,
             10.0,
             500,
-            TEXT_MUTED,
+            tokens.line_height_body,
+            tokens.text_muted,
             TextAlign::Right,
             false,
         );
-        emit.text(
+        emit.text_lh(
             "usage.model_usd",
             format!("${:.3}", model.cost_usd),
             Rect::new(tbl.right() - 88.0, ry, 76.0, 16.0),
-            FontFamily::UiMono,
+            tokens.font_mono,
             10.0,
             600,
-            ACCENT_EMERALD,
+            tokens.line_height_body,
+            tokens.success_text,
             TextAlign::Right,
             false,
         );
-        ry += 18.0;
+        ry += 17.5;
     }
     if rollup.by_model.is_empty() {
         emit.text(
             "usage.no_models",
             "No token model breakdowns recorded",
             tbl,
-            FontFamily::UiSans,
+            tokens.font_body,
             10.5,
             400,
-            TEXT_DIM,
+            tokens.text_dim,
             TextAlign::Center,
             false,
         );
@@ -2296,184 +3084,461 @@ fn build_tab_usage(emit: &mut SceneEmitter, state: &AppState, rect: Rect) {
     emit.pop_clip();
 }
 
-fn build_tab_settings(emit: &mut SceneEmitter, state: &AppState, rect: Rect) {
+fn build_tab_settings(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &AppState, rect: Rect) {
     emit.push_clip(ClipShape::Rect(rect));
-    let mut y = rect.y + 2.0 - state.settings_scroll_dp;
+    // Reserve 8 dp on right edge for scrollbar thumb clarity.
+    let inner_w = (rect.w - 8.0).max(200.0);
+    // Exact laid-out height: style(88)+gap(8) + integ(144)+gap(8) + priv(118)+gap(8) + emo(66)+gap(8) + sys(64)+pad(8) = 520 dp.
+    let total_content_h = crate::app_state::SETTINGS_TOTAL_CONTENT_H_DP;
+    let max_scroll = (total_content_h - rect.h).max(0.0);
+    let scroll_dp = state.settings_scroll_dp.clamp(0.0, max_scroll);
+    let mut y = rect.y + 2.0 - scroll_dp;
 
-    // 1. Integrations & Health LEDs.
-    let ag_card = Rect::new(rect.x, y, rect.w, 60.0);
-    emit.rrect(ag_card, 8.0, BG_CARD, Some(BORDER_SUBTLE), 1.0);
-    let ag_led = health_led_color(state.integrations.antigravity_health);
+    // 0. Prominent 2-column interactive Design Style Preview Card (P4).
+    let tile_gap = 8.0_f32;
+    let tile_w = (inner_w - tile_gap) * 0.5;
+    let tile_h = 88.0_f32;
+    for (idx, style) in DesignStyle::ALL.into_iter().enumerate() {
+        let preview = tokens_for(style);
+        let active = state.settings.design_style == style;
+        let tile = Rect::new(
+            rect.x + (idx as f32) * (tile_w + tile_gap),
+            y,
+            tile_w,
+            tile_h,
+        );
+        let hovered = emit.is_next_hovered();
+        emit.rrect(
+            tile,
+            tokens.radius_card_dp,
+            if active {
+                tokens.accent_primary_container
+            } else {
+                tokens.surface_card
+            },
+            Some(if active {
+                tokens.accent_primary
+            } else {
+                tokens.outline_interactive
+            }),
+            if active { 1.5 } else { 1.0 },
+        );
+        if hovered {
+            emit.rrect(
+                tile,
+                tokens.radius_card_dp,
+                tokens.surface_hover_overlay,
+                None,
+                0.0,
+            );
+        }
+
+        // Pure-vector mini theme swatch window inside preview tile.
+        let swatch = Rect::new(tile.x + 10.0, tile.y + 10.0, tile.w - 20.0, 42.0);
+        emit.rrect(
+            swatch,
+            preview.radius_well_dp.min(8.0),
+            preview.surface_shell.with_alpha(255),
+            Some(preview.divider),
+            1.0,
+        );
+        // Mini header indicator inside swatch (filled pill vs terracotta underline).
+        let mini_tab = Rect::new(swatch.x + 8.0, swatch.y + 8.0, 40.0, 12.0);
+        match preview.tab_indicator {
+            TabIndicatorStyle::FilledPill => {
+                emit.rrect(mini_tab, 6.0, preview.accent_primary_container, None, 0.0);
+            }
+            TabIndicatorStyle::BottomUnderline => {
+                emit.rrect(
+                    Rect::new(mini_tab.x + 4.0, mini_tab.bottom() - 2.0, 32.0, 2.0),
+                    1.0,
+                    preview.accent_primary,
+                    None,
+                    0.0,
+                );
+            }
+        }
+        // Mini sample card + accent button dot.
+        emit.rrect(
+            Rect::new(swatch.x + 8.0, swatch.y + 24.0, swatch.w - 58.0, 11.0),
+            preview.radius_tag_dp.min(4.0),
+            preview.surface_card,
+            preview.border_card,
+            if preview.border_card.is_some() {
+                1.0
+            } else {
+                0.0
+            },
+        );
+        emit.rrect(
+            Rect::new(swatch.right() - 42.0, swatch.y + 24.0, 34.0, 11.0),
+            preview.radius_pill_button_dp.min(5.5),
+            preview.accent_primary,
+            None,
+            0.0,
+        );
+        // Typography sample glyph ("Aa") in each theme's real display font!
+        emit.text_lh(
+            match style {
+                DesignStyle::Google => "preview.aa.google",
+                DesignStyle::Anthropic => "preview.aa.anthropic",
+            },
+            "Aa",
+            Rect::new(swatch.right() - 42.0, swatch.y + 5.0, 34.0, 18.0),
+            preview.font_display,
+            13.0,
+            700,
+            preview.line_height_display,
+            preview.text_primary,
+            TextAlign::Center,
+            false,
+        );
+
+        // Tile title + descriptor.
+        let subtitle = match style {
+            DesignStyle::Google => "M3 Tonal · Pill · Sans",
+            DesignStyle::Anthropic => "Warm Ink · Hairline · Serif",
+        };
+        emit.text_lh(
+            style.full_label(),
+            style.full_label(),
+            Rect::new(tile.x + 10.0, tile.y + 55.0, tile.w - 32.0, 16.0),
+            tokens.font_body,
+            10.5,
+            700,
+            tokens.line_height_body,
+            if active {
+                tokens.on_accent_primary_container
+            } else {
+                tokens.text_primary
+            },
+            TextAlign::Left,
+            true,
+        );
+        emit.text_lh(
+            subtitle,
+            subtitle,
+            Rect::new(tile.x + 10.0, tile.y + 70.0, tile.w - 20.0, 14.0),
+            tokens.font_body,
+            9.0,
+            500,
+            tokens.line_height_body,
+            if active {
+                tokens.on_accent_primary_container
+            } else {
+                tokens.text_muted
+            },
+            TextAlign::Left,
+            true,
+        );
+        // Pure-geometry active indicator badge in top-right (non-color cue).
+        if active {
+            let ind = Rect::new(tile.right() - 22.0, tile.y + 56.0, 12.0, 12.0);
+            emit.rrect(ind, 6.0, tokens.accent_primary, None, 0.0);
+            emit.rrect(
+                Rect::new(ind.x + 4.0, ind.y + 4.0, 4.0, 4.0),
+                2.0,
+                tokens.on_accent_primary,
+                None,
+                0.0,
+            );
+        }
+        emit.zone(
+            tile,
+            format!("settings.style.{}", style.label()),
+            CursorKind::Pointer,
+            UiAction::SetDesignStyle(style),
+        );
+    }
+    y += tile_h + 8.0;
+
+    // 1. Integrations & Health LEDs (single grouped well with hairline divider; split Uninstall!).
+    let integ_card = Rect::new(rect.x, y, inner_w, 144.0);
+    emit.card(
+        integ_card,
+        tokens.radius_well_dp,
+        tokens.surface_well,
+        tokens,
+    );
+
+    // Antigravity Hooks section.
+    let ag_y = integ_card.y + 8.0;
+    let ag_led = health_led_color(tokens, state.integrations.antigravity_health);
     emit.rrect(
-        Rect::new(ag_card.x + 10.0, ag_card.y + 12.0, 8.0, 8.0),
+        Rect::new(integ_card.x + 10.0, ag_y + 8.0, 8.0, 8.0),
         4.0,
         ag_led,
         None,
         0.0,
     );
-    emit.text(
+    emit.text_lh(
         "settings.ag_title",
         "Antigravity Hooks",
-        Rect::new(ag_card.x + 24.0, ag_card.y + 7.0, 150.0, 18.0),
-        FontFamily::UiSans,
-        11.5,
+        Rect::new(integ_card.x + 24.0, ag_y + 4.0, 150.0, 18.0),
+        tokens.font_body,
+        11.0,
         700,
-        TEXT_PRIMARY,
+        tokens.line_height_body,
+        tokens.text_primary,
         TextAlign::Left,
-        false,
+        true,
     );
     emit.button(
-        Rect::new(ag_card.right() - 188.0, ag_card.y + 6.0, 100.0, 22.0),
+        tokens,
+        Rect::new(integ_card.right() - 252.0, ag_y, 94.0, MIN_HIT_TARGET_DP),
         "Install / Repair",
-        BG_CHIP_ACTIVE,
+        tokens.accent_primary,
         None,
-        BG_NOTCH,
-        10.0,
+        0.0,
+        tokens.on_accent_primary,
+        9.5,
+        tokens.radius_button_dp,
+        false,
         UiAction::InstallAntigravityHooks,
     );
     emit.button(
-        Rect::new(ag_card.right() - 82.0, ag_card.y + 6.0, 72.0, 22.0),
+        tokens,
+        Rect::new(integ_card.right() - 152.0, ag_y, 70.0, MIN_HIT_TARGET_DP),
         "Test Hook",
-        BG_CHIP,
-        Some(BORDER_SUBTLE),
-        TEXT_PRIMARY,
-        10.0,
+        tokens.surface_chip,
+        Some(tokens.outline_interactive),
+        1.0,
+        tokens.text_primary,
+        9.5,
+        tokens.radius_button_dp,
+        false,
         UiAction::TestHook,
     );
+    emit.button(
+        tokens,
+        Rect::new(integ_card.right() - 76.0, ag_y, 66.0, MIN_HIT_TARGET_DP),
+        "Uninstall",
+        tokens.surface_card,
+        Some(tokens.outline_interactive),
+        1.0,
+        tokens.text_primary,
+        9.5,
+        tokens.radius_button_dp,
+        false,
+        UiAction::UninstallAntigravityHooks,
+    );
     if state.integrations.stale_antigravity_cli_warning {
-        emit.text(
+        emit.text_lh(
             "settings.ag_cli_warn",
             "Warning: stale antigravity-cli/hooks.json shadow entry detected",
-            Rect::new(ag_card.x + 10.0, ag_card.y + 34.0, ag_card.w - 20.0, 16.0),
-            FontFamily::UiSans,
+            Rect::new(integ_card.x + 10.0, ag_y + 28.0, integ_card.w - 20.0, 16.0),
+            tokens.font_body,
             9.5,
             600,
-            ACCENT_AMBER,
+            tokens.line_height_body,
+            tokens.warning,
             TextAlign::Left,
             true,
         );
     } else if let Some(ref res) = state.integrations.last_test_hook_result {
-        emit.text(
+        emit.text_lh(
             "settings.ag_test_res",
             res,
-            Rect::new(ag_card.x + 10.0, ag_card.y + 34.0, ag_card.w - 20.0, 16.0),
-            FontFamily::UiMono,
+            Rect::new(integ_card.x + 10.0, ag_y + 28.0, integ_card.w - 20.0, 16.0),
+            tokens.font_mono,
             9.5,
             500,
-            ACCENT_EMERALD,
+            tokens.line_height_body,
+            tokens.success_text,
             TextAlign::Left,
             true,
         );
     } else {
-        emit.text(
+        emit.text_lh(
             "settings.ag_sub",
-            format!("Status: {:?}", state.integrations.antigravity_health),
-            Rect::new(ag_card.x + 10.0, ag_card.y + 34.0, ag_card.w - 20.0, 16.0),
-            FontFamily::UiSans,
+            health_label(state.integrations.antigravity_health),
+            Rect::new(integ_card.x + 10.0, ag_y + 28.0, integ_card.w - 20.0, 16.0),
+            tokens.font_body,
             9.5,
             400,
-            TEXT_MUTED,
+            tokens.line_height_body,
+            tokens.text_muted,
             TextAlign::Left,
             true,
         );
     }
-    y += 66.0;
 
-    let oc_card = Rect::new(rect.x, y, rect.w, 56.0);
-    emit.rrect(oc_card, 8.0, BG_CARD, Some(BORDER_SUBTLE), 1.0);
-    let oc_led = health_led_color(state.integrations.opencode_health);
+    // Section divider.
     emit.rrect(
-        Rect::new(oc_card.x + 10.0, oc_card.y + 12.0, 8.0, 8.0),
+        Rect::new(
+            integ_card.x + 10.0,
+            integ_card.y + 62.0,
+            integ_card.w - 20.0,
+            1.0,
+        ),
+        0.0,
+        tokens.divider,
+        None,
+        0.0,
+    );
+
+    // OpenCode Plugin section (split UninstallOpenCodePlugin!).
+    let oc_y = integ_card.y + 70.0;
+    let oc_led = health_led_color(tokens, state.integrations.opencode_health);
+    emit.rrect(
+        Rect::new(integ_card.x + 10.0, oc_y + 8.0, 8.0, 8.0),
         4.0,
         oc_led,
         None,
         0.0,
     );
-    emit.text(
+    emit.text_lh(
         "settings.oc_title",
         format!(
             "OpenCode Plugin ({})",
             state.integrations.opencode_detected_version
         ),
-        Rect::new(oc_card.x + 24.0, oc_card.y + 7.0, 190.0, 18.0),
-        FontFamily::UiSans,
-        11.5,
+        Rect::new(integ_card.x + 24.0, oc_y + 4.0, 200.0, 18.0),
+        tokens.font_body,
+        11.0,
         700,
-        TEXT_PRIMARY,
+        tokens.line_height_body,
+        tokens.text_primary,
         TextAlign::Left,
         true,
     );
     emit.button(
-        Rect::new(oc_card.right() - 110.0, oc_card.y + 6.0, 100.0, 22.0),
+        tokens,
+        Rect::new(integ_card.right() - 176.0, oc_y, 94.0, MIN_HIT_TARGET_DP),
         "Install / Repair",
-        BG_CHIP_ACTIVE,
+        tokens.accent_primary,
         None,
-        BG_NOTCH,
-        10.0,
+        0.0,
+        tokens.on_accent_primary,
+        9.5,
+        tokens.radius_button_dp,
+        false,
         UiAction::InstallOpenCodePlugin,
     );
-    let mut mx = oc_card.x + 10.0;
+    emit.button(
+        tokens,
+        Rect::new(integ_card.right() - 76.0, oc_y, 66.0, MIN_HIT_TARGET_DP),
+        "Uninstall",
+        tokens.surface_card,
+        Some(tokens.outline_interactive),
+        1.0,
+        tokens.text_primary,
+        9.5,
+        tokens.radius_button_dp,
+        false,
+        UiAction::UninstallOpenCodePlugin,
+    );
+    let mut mx = integ_card.x + 10.0;
     for mode in OpenCodeModeOverride::ALL {
         let active = state.settings.opencode_mode == mode;
         emit.button(
-            Rect::new(mx, oc_card.y + 31.0, 48.0, 19.0),
+            tokens,
+            Rect::new(mx, oc_y + 30.0, 50.0, MIN_HIT_TARGET_DP),
             mode.label(),
-            if active { BG_CHIP_ACTIVE } else { BG_CHIP },
-            Some(BORDER_SUBTLE),
-            if active { BG_NOTCH } else { TEXT_PRIMARY },
+            if active {
+                tokens.accent_primary_container
+            } else {
+                tokens.surface_chip
+            },
+            if active {
+                Some(tokens.accent_primary)
+            } else {
+                Some(tokens.outline_interactive)
+            },
+            1.0,
+            if active {
+                tokens.on_accent_primary_container
+            } else {
+                tokens.text_primary
+            },
             9.5,
+            tokens.radius_chip_dp.min(MIN_HIT_TARGET_DP * 0.5),
+            false,
             UiAction::SetOpenCodeMode(mode),
         );
-        mx += 52.0;
+        mx += 56.0;
     }
-    y += 62.0;
+    emit.text_lh(
+        "settings.oc_sub",
+        health_label(state.integrations.opencode_health),
+        Rect::new(
+            mx + 6.0,
+            oc_y + 34.0,
+            (integ_card.right() - mx - 16.0).max(40.0),
+            16.0,
+        ),
+        tokens.font_body,
+        9.5,
+        400,
+        tokens.line_height_body,
+        tokens.text_muted,
+        TextAlign::Right,
+        true,
+    );
+    y += 152.0;
 
-    // 2. Closed Lyrics & 3 Privacy/Discovery Toggles.
-    let priv_card = Rect::new(rect.x, y, rect.w, 106.0);
-    emit.rrect(priv_card, 8.0, BG_CARD, Some(BORDER_SUBTLE), 1.0);
-    draw_toggle_row(
-        emit,
-        priv_card.x + 10.0,
-        priv_card.y + 6.0,
-        priv_card.w - 20.0,
-        "Closed-Notch Live Lyrics",
-        state.settings.closed_lyrics_enabled,
-        SettingToggle::ClosedLyrics,
+    // 2. Closed Lyrics & 3 Privacy/Discovery Toggles (full 26 dp clickable rows).
+    let priv_card = Rect::new(rect.x, y, inner_w, 118.0);
+    emit.card(
+        priv_card,
+        tokens.radius_well_dp,
+        tokens.surface_well,
+        tokens,
     );
-    draw_toggle_row(
-        emit,
-        priv_card.x + 10.0,
-        priv_card.y + 30.0,
-        priv_card.w - 20.0,
-        "SponsorBlock MV Offset (4-hex k-anon)",
-        state.settings.sponsorblock_enabled,
-        SettingToggle::SponsorBlock,
-    );
-    draw_toggle_row(
-        emit,
-        priv_card.x + 10.0,
-        priv_card.y + 54.0,
-        priv_card.w - 20.0,
-        "NetEase Fallback (opt-in)",
-        state.settings.netease_enabled,
-        SettingToggle::NetEase,
-    );
-    draw_toggle_row(
-        emit,
-        priv_card.x + 10.0,
-        priv_card.y + 78.0,
-        priv_card.w - 20.0,
-        "YT TimedText Captions (opt-in)",
-        state.settings.timedtext_enabled,
-        SettingToggle::TimedText,
-    );
-    y += 112.0;
+    for (i, (label, on, toggle)) in [
+        (
+            "Closed-Notch Live Lyrics",
+            state.settings.closed_lyrics_enabled,
+            SettingToggle::ClosedLyrics,
+        ),
+        (
+            "SponsorBlock MV Offset (4-hex k-anon)",
+            state.settings.sponsorblock_enabled,
+            SettingToggle::SponsorBlock,
+        ),
+        (
+            "NetEase Fallback (opt-in)",
+            state.settings.netease_enabled,
+            SettingToggle::NetEase,
+        ),
+        (
+            "YT TimedText Captions (opt-in)",
+            state.settings.timedtext_enabled,
+            SettingToggle::TimedText,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ry = priv_card.y + 6.0 + (i as f32) * 27.0;
+        if i > 0 {
+            emit.rrect(
+                Rect::new(priv_card.x + 10.0, ry - 1.0, priv_card.w - 20.0, 1.0),
+                0.0,
+                tokens.divider,
+                None,
+                0.0,
+            );
+        }
+        draw_toggle_row(
+            emit,
+            tokens,
+            priv_card.x + 10.0,
+            ry,
+            priv_card.w - 20.0,
+            label,
+            on,
+            toggle,
+        );
+    }
+    y += 126.0;
 
-    // 3. Emotion Engine & Appearance.
-    let emo_card = Rect::new(rect.x, y, rect.w, 54.0);
-    emit.rrect(emo_card, 8.0, BG_CARD, Some(BORDER_SUBTLE), 1.0);
+    // 3. Emotion Engine & Appearance (>= 24 dp buttons, focus ring on Configure API Key).
+    let emo_card = Rect::new(rect.x, y, inner_w, 66.0);
+    emit.card(emo_card, tokens.radius_well_dp, tokens.surface_well, tokens);
     draw_toggle_row(
         emit,
+        tokens,
         emo_card.x + 10.0,
         emo_card.y + 6.0,
         emo_card.w - 20.0,
@@ -2482,25 +3547,43 @@ fn build_tab_settings(emit: &mut SceneEmitter, state: &AppState, rect: Rect) {
         SettingToggle::EmotionRemote,
     );
     emit.button(
-        Rect::new(emo_card.x + 10.0, emo_card.y + 30.0, 180.0, 19.0),
+        tokens,
+        Rect::new(
+            emo_card.x + 10.0,
+            emo_card.y + 36.0,
+            152.0,
+            MIN_HIT_TARGET_DP,
+        ),
         "Configure API Key…",
-        BG_CHIP,
-        Some(BORDER_SUBTLE),
-        TEXT_MUTED,
+        tokens.surface_chip,
+        Some(tokens.outline_interactive),
+        1.0,
+        tokens.text_primary,
         9.5,
+        tokens.radius_button_dp,
+        state.wants_keyboard_focus,
         UiAction::FocusEmotionKeyInput,
     );
     emit.button(
-        Rect::new(emo_card.x + 198.0, emo_card.y + 30.0, 108.0, 19.0),
+        tokens,
+        Rect::new(
+            emo_card.x + 168.0,
+            emo_card.y + 36.0,
+            114.0,
+            MIN_HIT_TARGET_DP,
+        ),
         if state.settings.reduced_motion {
             "Motion: Reduced"
         } else {
             "Motion: Full"
         },
-        BG_CHIP,
-        Some(BORDER_SUBTLE),
-        TEXT_PRIMARY,
+        tokens.surface_chip,
+        Some(tokens.outline_interactive),
+        1.0,
+        tokens.text_primary,
         9.5,
+        tokens.radius_button_dp,
+        false,
         UiAction::ToggleSetting(SettingToggle::ReducedMotion),
     );
     let next_sky = match state.settings.sky_mode {
@@ -2512,21 +3595,31 @@ fn build_tab_settings(emit: &mut SceneEmitter, state: &AppState, rect: Rect) {
         SkyMode::Cycle30m => SkyMode::AutoSolar,
     };
     emit.button(
-        Rect::new(emo_card.x + 312.0, emo_card.y + 30.0, 126.0, 19.0),
-        &format!("Sky: {:?}", state.settings.sky_mode),
-        BG_CHIP,
-        Some(BORDER_SUBTLE),
-        TEXT_PRIMARY,
+        tokens,
+        Rect::new(
+            emo_card.x + 288.0,
+            emo_card.y + 36.0,
+            (emo_card.w - 298.0).max(110.0),
+            MIN_HIT_TARGET_DP,
+        ),
+        &format!("Sky: {}", sky_mode_label(state.settings.sky_mode)),
+        tokens.surface_chip,
+        Some(tokens.outline_interactive),
+        1.0,
+        tokens.text_primary,
         9.5,
+        tokens.radius_button_dp,
+        false,
         UiAction::SetSkyMode(next_sky),
     );
-    y += 60.0;
+    y += 74.0;
 
-    // 4. System: Sounds / Autostart / Hotkey / Monitor (Follow Cursor deferred).
-    let sys_card = Rect::new(rect.x, y, rect.w, 60.0);
-    emit.rrect(sys_card, 8.0, BG_CARD, Some(BORDER_SUBTLE), 1.0);
+    // 4. System: Sounds / Autostart / Hotkey (`Win+Shift+N`) / Monitor / Sleep.
+    let sys_card = Rect::new(rect.x, y, inner_w, 64.0);
+    emit.card(sys_card, tokens.radius_well_dp, tokens.surface_well, tokens);
     draw_toggle_row(
         emit,
+        tokens,
         sys_card.x + 10.0,
         sys_card.y + 6.0,
         (sys_card.w - 30.0) * 0.5,
@@ -2536,6 +3629,7 @@ fn build_tab_settings(emit: &mut SceneEmitter, state: &AppState, rect: Rect) {
     );
     draw_toggle_row(
         emit,
+        tokens,
         sys_card.x + (sys_card.w * 0.5) + 4.0,
         sys_card.y + 6.0,
         (sys_card.w - 30.0) * 0.5,
@@ -2543,33 +3637,50 @@ fn build_tab_settings(emit: &mut SceneEmitter, state: &AppState, rect: Rect) {
         state.settings.autostart_enabled,
         SettingToggle::Autostart,
     );
-    emit.text(
+    emit.text_lh(
         "settings.sys_note",
         format!(
-            "Hotkey: {}  ·  Monitor: Primary (Follow Cursor deferred post-v1)  ·  Sleep: {}",
+            "Hotkey: {}  ·  Monitor: Primary  ·  Sleep: {}",
             state.settings.hotkey,
             state.settings.sleep_retirement.label()
         ),
         Rect::new(
             sys_card.x + 10.0,
-            sys_card.y + 34.0,
+            sys_card.y + 38.0,
             sys_card.w - 20.0,
             18.0,
         ),
-        FontFamily::UiSans,
+        tokens.font_body,
         9.5,
         400,
-        TEXT_MUTED,
+        tokens.line_height_body,
+        tokens.text_muted,
         TextAlign::Left,
         true,
     );
     let _ = SleepRetirement::ALL;
 
     emit.pop_clip();
+
+    // Subtle scrollbar thumb inside right gutter when content overflows viewport.
+    if max_scroll > 0.5 {
+        let track_h = (rect.h - 12.0).max(20.0);
+        let thumb_h = ((rect.h / total_content_h) * track_h).max(24.0);
+        let thumb_y = rect.y + 6.0 + (scroll_dp / max_scroll) * (track_h - thumb_h);
+        emit.rrect(
+            Rect::new(rect.right() - 4.0, thumb_y, 3.0, thumb_h),
+            1.5,
+            tokens.outline_interactive,
+            None,
+            0.0,
+        );
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_toggle_row(
     emit: &mut SceneEmitter,
+    tokens: &ThemeTokens,
     x: f32,
     y: f32,
     w: f32,
@@ -2577,37 +3688,151 @@ fn draw_toggle_row(
     on: bool,
     toggle: SettingToggle,
 ) {
-    emit.text(
+    let row_h = 26.0_f32;
+    let row_rect = Rect::new(x, y, w, row_h);
+    if emit.is_next_hovered() {
+        emit.rrect(
+            row_rect,
+            tokens.radius_tag_dp,
+            tokens.surface_hover_overlay,
+            None,
+            0.0,
+        );
+    }
+    emit.text_lh(
         label,
         label,
-        Rect::new(x, y + 1.0, (w - 48.0).max(40.0), 18.0),
-        FontFamily::UiSans,
+        Rect::new(x + 2.0, y + 5.0, (w - 46.0).max(40.0), 18.0),
+        tokens.font_body,
         10.5,
         500,
-        TEXT_PRIMARY,
+        tokens.line_height_body,
+        tokens.text_primary,
         TextAlign::Left,
         true,
     );
-    let sw = Rect::new(x + w - 42.0, y, 42.0, 20.0);
-    emit.button(
-        sw,
-        if on { "ON" } else { "OFF" },
-        if on { ACCENT_EMERALD } else { BG_CHIP },
-        Some(BORDER_SUBTLE),
-        if on { BG_NOTCH } else { TEXT_MUTED },
-        9.5,
+
+    // Pure-geometry 36x20 dp toggle switch (zero Unicode glyphs -> razor-sharp at 100-200% DPI & GDI!).
+    let track = Rect::new(x + w - 38.0, y + 3.0, 36.0, 20.0);
+    emit.rrect(
+        track,
+        tokens.radius_switch_track_dp,
+        if on {
+            tokens.switch_on_track
+        } else {
+            tokens.switch_off_track
+        },
+        if on {
+            None
+        } else {
+            Some(tokens.switch_off_border)
+        },
+        if on { 0.0 } else { 1.0 },
+    );
+    match tokens.switch_style {
+        SwitchStyle::Stadium => {
+            if on {
+                let thumb = Rect::new(track.right() - 18.0, track.y + 2.0, 16.0, 16.0);
+                emit.rrect(thumb, 8.0, tokens.switch_on_thumb, None, 0.0);
+                // Non-color `I` bar cue.
+                emit.rrect(
+                    Rect::new(thumb.x + 7.0, thumb.y + 4.5, 2.0, 7.0),
+                    1.0,
+                    tokens.switch_on_track,
+                    None,
+                    0.0,
+                );
+            } else {
+                let thumb = Rect::new(track.x + 4.0, track.y + 4.0, 12.0, 12.0);
+                emit.rrect(thumb, 6.0, tokens.switch_off_thumb, None, 0.0);
+                // Non-color `O` hollow cue.
+                emit.rrect(
+                    Rect::new(thumb.x + 4.0, thumb.y + 4.0, 4.0, 4.0),
+                    2.0,
+                    tokens.switch_off_track,
+                    None,
+                    0.0,
+                );
+            }
+        }
+        SwitchStyle::Architectural => {
+            if on {
+                let thumb = Rect::new(track.right() - 17.0, track.y + 3.0, 14.0, 14.0);
+                emit.rrect(
+                    thumb,
+                    tokens.radius_switch_thumb_dp,
+                    tokens.switch_on_thumb,
+                    None,
+                    0.0,
+                );
+                emit.rrect(
+                    Rect::new(thumb.x + 6.0, thumb.y + 4.0, 2.0, 6.0),
+                    0.5,
+                    tokens.switch_on_track,
+                    None,
+                    0.0,
+                );
+            } else {
+                let thumb = Rect::new(track.x + 4.0, track.y + 4.0, 12.0, 12.0);
+                emit.rrect(
+                    thumb,
+                    tokens.radius_switch_thumb_dp,
+                    tokens.switch_off_thumb,
+                    None,
+                    0.0,
+                );
+                emit.rrect(
+                    Rect::new(thumb.x + 4.0, thumb.y + 4.0, 4.0, 4.0),
+                    1.0,
+                    tokens.switch_off_track,
+                    None,
+                    0.0,
+                );
+            }
+        }
+    }
+
+    // Entire row is clickable (>= 26 dp tall!).
+    emit.zone(
+        row_rect,
+        label,
+        CursorKind::Pointer,
         UiAction::ToggleSetting(toggle),
     );
 }
 
-fn health_led_color(health: notchi_protocol::HookHealth) -> ColorRgba {
+fn health_led_color(tokens: &ThemeTokens, health: notchi_protocol::HookHealth) -> ColorRgba {
     match health {
-        notchi_protocol::HookHealth::Healthy => ACCENT_EMERALD,
+        notchi_protocol::HookHealth::Healthy => tokens.success,
         notchi_protocol::HookHealth::Outdated | notchi_protocol::HookHealth::CliShadowWarning => {
-            ACCENT_AMBER
+            tokens.warning
         }
-        notchi_protocol::HookHealth::Corrupt => ACCENT_RED,
-        notchi_protocol::HookHealth::Missing | notchi_protocol::HookHealth::Disabled => TEXT_DIM,
+        notchi_protocol::HookHealth::Corrupt => tokens.error,
+        notchi_protocol::HookHealth::Missing | notchi_protocol::HookHealth::Disabled => {
+            tokens.text_dim
+        }
+    }
+}
+
+const fn health_label(health: notchi_protocol::HookHealth) -> &'static str {
+    match health {
+        notchi_protocol::HookHealth::Healthy => "Healthy",
+        notchi_protocol::HookHealth::Outdated => "Outdated — click Install / Repair",
+        notchi_protocol::HookHealth::CliShadowWarning => "CLI shadow warning — check hooks.json",
+        notchi_protocol::HookHealth::Corrupt => "Corrupt config — click Install / Repair",
+        notchi_protocol::HookHealth::Missing => "Not installed",
+        notchi_protocol::HookHealth::Disabled => "Disabled",
+    }
+}
+
+const fn sky_mode_label(mode: SkyMode) -> &'static str {
+    match mode {
+        SkyMode::AutoSolar => "Auto Solar",
+        SkyMode::Dawn => "Dawn",
+        SkyMode::Daylight => "Daylight",
+        SkyMode::Sunset => "Sunset",
+        SkyMode::Night => "Night",
+        SkyMode::Cycle30m => "30m Cycle",
     }
 }
 
@@ -2940,5 +4165,359 @@ mod tests {
         assert!(texts.iter().any(|t| t.contains("OpenCode Spend: $4.50")));
         assert!(texts.iter().any(|t| t.contains("1100000 tokens")));
         assert!(texts.iter().any(|t| t.contains("claude-sonnet-4")));
+    }
+
+    #[test]
+    fn design_style_serde_roundtrip_and_tolerant_fallback() {
+        use serde::de::value::{Error as DeError, StrDeserializer, UnitDeserializer};
+        use serde::Deserialize;
+
+        let de_str = |s: &str| {
+            let d: StrDeserializer<'_, DeError> = StrDeserializer::new(s);
+            DesignStyle::deserialize(d).ok()
+        };
+        assert_eq!(de_str("google"), Some(DesignStyle::Google));
+        assert_eq!(de_str("anthropic"), Some(DesignStyle::Anthropic));
+        assert_eq!(de_str("ANTHROPIC"), Some(DesignStyle::Anthropic));
+        assert_eq!(de_str("future_material_9"), Some(DesignStyle::Google));
+        assert_eq!(de_str(""), Some(DesignStyle::Google));
+
+        let unit: UnitDeserializer<DeError> = UnitDeserializer::new();
+        assert_eq!(
+            DesignStyle::deserialize(unit).ok(),
+            Some(DesignStyle::Google)
+        );
+        assert_eq!(DesignStyle::Google.toggled(), DesignStyle::Anthropic);
+        assert_eq!(DesignStyle::Anthropic.toggled(), DesignStyle::Google);
+    }
+
+    #[test]
+    fn dual_theme_scenes_differ_in_fonts_colors_and_radii() {
+        let mut st = AppState::new(1920.0, 1.0);
+        st.apply_action(UiAction::Expand, 0.0);
+        st.apply_action(UiAction::SwitchTab(ActiveTab::Usage), 0.0);
+        st.springs.snap_all();
+        let google_scene = build_scene(&st, &measurer(), 1.0, 21.0);
+
+        st.apply_action(UiAction::ToggleDesignStyle, 0.5);
+        assert_eq!(st.settings.design_style, DesignStyle::Anthropic);
+        let effects = st.drain_host_effects();
+        assert!(effects.contains(&crate::app_state::HostEffect::PersistSettings));
+        let anthropic_scene = build_scene(&st, &measurer(), 1.0, 21.0);
+
+        let shell_fill = |s: &RenderScene| {
+            s.primitives.iter().find_map(|p| match p {
+                ScenePrimitive::NotchSilhouetteFill { fill, .. } => Some(*fill),
+                _ => None,
+            })
+        };
+        assert_ne!(shell_fill(&google_scene), shell_fill(&anthropic_scene));
+
+        let g_has_display = google_scene.primitives.iter().any(|p| {
+            matches!(p, ScenePrimitive::TextRun(t) if t.font_family == FontFamily::UiSansDisplay)
+        });
+        let a_has_serif = anthropic_scene.primitives.iter().any(
+            |p| matches!(p, ScenePrimitive::TextRun(t) if t.font_family == FontFamily::UiSerif),
+        );
+        assert!(g_has_display, "Google scene must use UiSansDisplay");
+        assert!(a_has_serif, "Anthropic scene must use UiSerif");
+
+        let g_hero_r = google_scene.primitives.iter().find_map(|p| match p {
+            ScenePrimitive::RoundedRect {
+                rect, radius_dp, ..
+            } if (rect.h - 72.0).abs() < 0.1 => Some(*radius_dp),
+            _ => None,
+        });
+        let a_hero_r = anthropic_scene.primitives.iter().find_map(|p| match p {
+            ScenePrimitive::RoundedRect {
+                rect, radius_dp, ..
+            } if (rect.h - 72.0).abs() < 0.1 => Some(*radius_dp),
+            _ => None,
+        });
+        assert_eq!(g_hero_r, Some(16.0));
+        assert_eq!(a_hero_r, Some(10.0));
+    }
+
+    #[test]
+    fn header_controls_do_not_overlap_at_480_and_560() {
+        let mut st = AppState::new(1920.0, 1.0);
+        st.apply_action(UiAction::Expand, 0.0);
+        for tab in [ActiveTab::Notchi, ActiveTab::Lyrics] {
+            st.apply_action(UiAction::SwitchTab(tab), 0.0);
+            st.springs.snap_all();
+            let built = build_scene_with_actions(&st, &measurer(), 1.0, 12.0);
+            let header_zones: Vec<&HitZone> = built
+                .scene
+                .hit_test
+                .zones
+                .iter()
+                .filter(|z| z.rect.y < EXPANDED_HEADER_H_DP)
+                .collect();
+            assert!(
+                header_zones.len() >= 8,
+                "expected all header controls present"
+            );
+            for i in 0..header_zones.len() {
+                for j in (i + 1)..header_zones.len() {
+                    let a = header_zones[i].rect;
+                    let b = header_zones[j].rect;
+                    let overlaps = a.x < b.right() - 0.1
+                        && a.right() > b.x + 0.1
+                        && a.y < b.bottom() - 0.1
+                        && a.bottom() > b.y + 0.1;
+                    assert!(
+                        !overlaps,
+                        "header overlap in {tab:?}: {:?} vs {:?}",
+                        header_zones[i], header_zones[j]
+                    );
+                }
+            }
+            assert!(built
+                .actions
+                .values()
+                .any(|a| *a == UiAction::ToggleDesignStyle));
+        }
+    }
+
+    #[test]
+    fn settings_hit_zones_are_clipped_out_when_scrolled_above_viewport() {
+        let mut st = AppState::new(1920.0, 1.0);
+        st.apply_action(UiAction::Expand, 0.0);
+        st.apply_action(UiAction::SwitchTab(ActiveTab::Settings), 0.0);
+        st.springs.snap_all();
+        st.apply_action(UiAction::ScrollVertical { delta_dp: 200.0 }, 0.0);
+        assert!(st.settings_scroll_dp > 100.0);
+
+        let built = build_scene_with_actions(&st, &measurer(), 1.0, 12.0);
+        assert!(built.scene.has_balanced_clips());
+        let viewport_top = EXPANDED_HEADER_H_DP + 4.0;
+        for z in &built.scene.hit_test.zones {
+            if let Some(action) = built.actions.get(&z.id) {
+                let is_header = matches!(
+                    action,
+                    UiAction::TogglePin
+                        | UiAction::ToggleMute
+                        | UiAction::BackFromSubagent
+                        | UiAction::SwitchTab(_)
+                        | UiAction::ToggleDesignStyle
+                        | UiAction::Collapse
+                );
+                if !is_header {
+                    assert!(
+                        z.rect.y >= viewport_top - 0.01,
+                        "scrolled control leaked into header: {:?} at y={}",
+                        z.label,
+                        z.rect.y
+                    );
+                }
+            }
+        }
+        assert!(
+            !built
+                .actions
+                .values()
+                .any(|a| matches!(a, UiAction::SetDesignStyle(_))),
+            "top style preview card scrolled above viewport must not emit HitZones"
+        );
+    }
+
+    #[test]
+    fn all_interactive_hit_zones_meet_24dp_min_height() {
+        let mut st = AppState::new(1920.0, 1.0);
+        st.media = Some(MediaSnapshot {
+            track_key: "t-hit".to_owned(),
+            title: "Song".to_owned(),
+            artist: "Artist".to_owned(),
+            duration_s: 180.0,
+            is_playing: true,
+            ..MediaSnapshot::default()
+        });
+        st.active_lyric.metadata.mv_shifted = true;
+        st.active_lyric.metadata.offtopic_total_s = 12.0;
+        st.apply_action(UiAction::Expand, 0.0);
+        for tab in ActiveTab::ALL {
+            st.apply_action(UiAction::SwitchTab(tab), 0.0);
+            st.springs.snap_all();
+            let built = build_scene_with_actions(&st, &measurer(), 1.0, 12.0);
+            for z in &built.scene.hit_test.zones {
+                assert!(
+                    z.rect.h >= MIN_HIT_TARGET_DP - 0.01,
+                    "hit zone {:?} in {tab:?} too short: {} dp",
+                    z.label,
+                    z.rect.h
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vietnamese_stacked_diacritics_have_sufficient_line_height_headroom() {
+        let mut st = AppState::new(1920.0, 1.0);
+        st.media = Some(MediaSnapshot {
+            track_key: "vn-diacritics".to_owned(),
+            title: "Ể Ử Ặ Ệ Ỗ Ắ".to_owned(),
+            artist: "Đường Nguyễn Hưởng".to_owned(),
+            is_playing: true,
+            ..MediaSnapshot::default()
+        });
+        st.lyrics_lines = vec![LyricLine {
+            time_s: 0.0,
+            end_s: Some(5.0),
+            text: "Ể Ử Ặ Ệ Ỗ Ắ — Đêm buồn tỉnh lẻ".to_owned(),
+            words: vec![],
+        }];
+        st.active_lyric = ActiveLyricFrame {
+            line_index: Some(0),
+            line_text: "Ể Ử Ặ Ệ Ỗ Ắ — Đêm buồn tỉnh lẻ".to_owned(),
+            ..ActiveLyricFrame::default()
+        };
+        st.apply_action(UiAction::Expand, 0.0);
+        st.apply_action(UiAction::SwitchTab(ActiveTab::Lyrics), 0.0);
+        st.springs.snap_all();
+
+        for (style, min_mult, expected_fam) in [
+            (DesignStyle::Google, 1.25_f32, FontFamily::UiSansDisplay),
+            (DesignStyle::Anthropic, 1.32_f32, FontFamily::UiSerif),
+        ] {
+            st.apply_action(UiAction::SetDesignStyle(style), 0.5);
+            let scene = build_scene(&st, &measurer(), 1.0, 12.0);
+            let active_run = scene.primitives.iter().find_map(|p| match p {
+                ScenePrimitive::TextRun(t) if t.text.contains("Đêm buồn tỉnh lẻ") => {
+                    Some(t)
+                }
+                _ => None,
+            });
+            assert!(active_run.is_some());
+            if let Some(t) = active_run {
+                assert_eq!(t.font_family, expected_fam);
+                assert!(
+                    t.line_height_mult >= min_mult,
+                    "{style:?} line_height_mult {} < {min_mult}",
+                    t.line_height_mult
+                );
+                assert!(
+                    t.rect.h >= t.font_size_dp * min_mult - 0.1,
+                    "{style:?} box height {} too tight for {} dp em",
+                    t.rect.h,
+                    t.font_size_dp
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn collapsed_notch_stays_dark_and_adapts_inner_accent() {
+        let mut st = AppState::new(1920.0, 1.0);
+        st.apply_action(UiAction::SetDesignStyle(DesignStyle::Google), 0.0);
+        let g = build_scene(&st, &measurer(), 1.0, 12.0);
+        st.apply_action(UiAction::SetDesignStyle(DesignStyle::Anthropic), 0.0);
+        let a = build_scene(&st, &measurer(), 1.0, 12.0);
+
+        let shell = |s: &RenderScene| {
+            s.primitives.iter().find_map(|p| match p {
+                ScenePrimitive::NotchSilhouetteFill { fill, .. } => Some(*fill),
+                _ => None,
+            })
+        };
+        if let (Some(gf), Some(af)) = (shell(&g), shell(&a)) {
+            assert!(gf.r <= 20 && gf.g <= 20 && gf.b <= 24);
+            assert!(af.r <= 20 && af.g <= 20 && af.b <= 24);
+        }
+        assert_ne!(
+            tokens_for(DesignStyle::Google).collapsed_accent,
+            tokens_for(DesignStyle::Anthropic).collapsed_accent
+        );
+    }
+
+    #[test]
+    fn settings_exposes_split_uninstall_actions_and_win_shift_n_hotkey() {
+        let mut st = AppState::new(1920.0, 1.0);
+        assert_eq!(st.settings.hotkey, "Win+Shift+N");
+        st.apply_action(UiAction::Expand, 0.0);
+        st.apply_action(UiAction::SwitchTab(ActiveTab::Settings), 0.0);
+        st.springs.snap_all();
+        let built = build_scene_with_actions(&st, &measurer(), 1.0, 12.0);
+        assert!(built
+            .actions
+            .values()
+            .any(|a| *a == UiAction::UninstallAntigravityHooks));
+        assert!(built
+            .actions
+            .values()
+            .any(|a| *a == UiAction::UninstallOpenCodePlugin));
+        assert!(built
+            .actions
+            .values()
+            .any(|a| *a == UiAction::SetDesignStyle(DesignStyle::Anthropic)));
+
+        st.apply_action(UiAction::UninstallOpenCodePlugin, 0.5);
+        let effects = st.drain_host_effects();
+        assert!(effects.contains(&crate::app_state::HostEffect::UninstallOpenCodePlugin));
+        assert!(!effects.contains(&crate::app_state::HostEffect::UninstallAntigravityHooks));
+    }
+
+    #[test]
+    fn color_popover_is_topmost_over_banner_and_feed() {
+        let mut st = AppState::new(1920.0, 1.0);
+        let env = HookEnvelope {
+            v: 1,
+            provider: AgentProvider::OpenCode,
+            session_id: "oc-pop".to_owned(),
+            event: EventKind::PermissionAsked,
+            ts_ms: 1000,
+            cwd: Some("C:\\repo".to_owned()),
+            model: None,
+            prompt_snippet: None,
+            tool_name: Some("bash".to_owned()),
+            tool_category: Some(ToolCategory::Exec),
+            tool_call_id: Some("p1".to_owned()),
+            tool_input_summary: Some("echo hi".to_owned()),
+            error: None,
+            subagent: None,
+            hook_pid: None,
+            daemon_started_ms: None,
+            confidence: Confidence::Exact,
+            usage_hint: None,
+        };
+        st.ingest_envelope(&env, 1.0);
+        st.apply_action(UiAction::Expand, 1.0);
+        st.apply_action(UiAction::ToggleColorPopover, 1.0);
+        st.springs.snap_all();
+
+        let built = build_scene_with_actions(&st, &measurer(), 1.0, 12.0);
+        assert!(built.scene.has_balanced_clips());
+        let swatch_zone = built
+            .scene
+            .hit_test
+            .zones
+            .iter()
+            .find(|z| z.label.as_deref() == Some("swatch.0"));
+        assert!(swatch_zone.is_some(), "swatch.0 must exist");
+        if let Some(sz) = swatch_zone {
+            let hit = built.action_at(sz.rect.center().x, sz.rect.bottom() - 2.0);
+            assert!(
+                matches!(hit, Some(UiAction::SetSessionColor { hue_slot: 0, .. })),
+                "color popover swatch must win z-order over banner/feed, got {hit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_scroll_clamps_to_exact_max_with_zero_dead_overscroll() {
+        let mut st = AppState::new(1920.0, 1.0);
+        st.apply_action(UiAction::Expand, 0.0);
+        st.apply_action(UiAction::SwitchTab(ActiveTab::Settings), 0.0);
+        st.springs.snap_all();
+
+        let expected_max = crate::app_state::SETTINGS_TOTAL_CONTENT_H_DP
+            - crate::app_state::SETTINGS_VIEWPORT_H_DP;
+        assert!((expected_max - 148.0).abs() < 0.01);
+
+        st.apply_action(UiAction::ScrollVertical { delta_dp: 1000.0 }, 0.0);
+        assert!((st.settings_scroll_dp - 148.0).abs() < 0.01);
+
+        // Immediate upward scroll responds on the very first wheel notch (zero dead zone!).
+        st.apply_action(UiAction::ScrollVertical { delta_dp: -10.0 }, 0.0);
+        assert!((st.settings_scroll_dp - 138.0).abs() < 0.01);
     }
 }
