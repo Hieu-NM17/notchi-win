@@ -1,5 +1,5 @@
-//! NTFS DACL hardening for `<data_dir>` and `ipc.json` (owner-SID + `SYSTEM` only,
-//! inheritance disabled, non-reparse handle-based `SetSecurityInfo`, ADR-002 & S5).
+//! NTFS DACL hardening for `<data_dir>` and `ipc.json` (owner-SID + `SYSTEM` +
+//! `Administrators` only, inheritance disabled, non-reparse handle-based `SetSecurityInfo`, ADR-002 & S5).
 
 use std::ffi::c_void;
 use std::path::Path;
@@ -25,8 +25,8 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// `FILE_PERSISTENT_ACLS` flag returned by `GetVolumeInformationW`.
 const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
-/// `WRITE_DAC` standard access right (`winnt.h`).
-const WRITE_DAC_ACCESS: u32 = 0x0004_0000;
+/// `READ_CONTROL | WRITE_DAC` standard access rights required by `SetSecurityInfo(SE_FILE_OBJECT)`.
+const READ_CONTROL_AND_WRITE_DAC: u32 = 0x0002_0000 | 0x0004_0000;
 
 /// Result of attempting to apply an owner+`SYSTEM` NTFS DACL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,12 +59,12 @@ impl Drop for LocalMemGuard {
     }
 }
 
-/// Applies `D:P(A;;FA;;;<USER_SID>)(A;;FA;;;SY)` to a file via a non-reparse handle.
+/// Applies `D:P(A;;FA;;;<USER_SID>)(A;;FA;;;SY)(A;;FA;;;BA)` to a file via a non-reparse handle.
 pub fn restrict_file_to_owner_and_system(path: &Path) -> Result<AclOutcome, String> {
     restrict_object_to_owner_and_system(path, false)
 }
 
-/// Applies `D:P(A;;FA;;;<USER_SID>)(A;;FA;;;SY)` to a directory via a non-reparse handle.
+/// Applies `D:P(A;OICI;FA;;;<USER_SID>)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` to a directory via a non-reparse handle.
 pub fn restrict_dir_to_owner_and_system(path: &Path) -> Result<AclOutcome, String> {
     restrict_object_to_owner_and_system(path, true)
 }
@@ -117,9 +117,9 @@ fn restrict_object_to_owner_and_system(path: &Path, is_dir: bool) -> Result<AclO
 
     let user_sid_str = current_user_sid_string()?;
     let sddl = if is_dir {
-        format!("D:P(A;OICI;FA;;;{user_sid_str})(A;OICI;FA;;;SY)")
+        format!("D:P(A;OICI;FA;;;{user_sid_str})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
     } else {
-        format!("D:P(A;;FA;;;{user_sid_str})(A;;FA;;;SY)")
+        format!("D:P(A;;FA;;;{user_sid_str})(A;;FA;;;SY)(A;;FA;;;BA)")
     };
     let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
     let wide_path: Vec<u16> = path
@@ -136,7 +136,7 @@ fn restrict_object_to_owner_and_system(path: &Path, is_dir: bool) -> Result<AclO
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide_path.as_ptr()),
-            WRITE_DAC_ACCESS,
+            READ_CONTROL_AND_WRITE_DAC,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
@@ -145,7 +145,7 @@ fn restrict_object_to_owner_and_system(path: &Path, is_dir: bool) -> Result<AclO
         )
         .map_err(|e| {
             format!(
-                "CreateFileW(WRITE_DAC) failed for '{}': {e}",
+                "CreateFileW(READ_CONTROL|WRITE_DAC) failed for '{}': {e}",
                 path.display()
             )
         })?
@@ -190,7 +190,7 @@ fn restrict_object_to_owner_and_system(path: &Path, is_dir: bool) -> Result<AclO
         return Err("SDDL produced no DACL".to_owned());
     }
 
-    // SAFETY: `handle_guard.0` is a verified non-reparse handle opened with `WRITE_DAC`;
+    // SAFETY: `handle_guard.0` is a verified non-reparse handle opened with `READ_CONTROL | WRITE_DAC`;
     // `dacl` remains valid for the call via `_sd_guard`.
     let err = unsafe {
         SetSecurityInfo(
@@ -252,5 +252,37 @@ fn current_user_sid_string() -> Result<String, String> {
         sid_pwstr
             .to_string()
             .map_err(|e| format!("invalid UTF-16 SID string: {e}"))
+    }
+}
+
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restricts_temp_dir_and_file_and_allows_subsequent_io() {
+        let dir = std::env::temp_dir().join(format!("notchi-acl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ipc.json");
+        std::fs::write(&file, b"{}").unwrap();
+
+        let dir_res = restrict_dir_to_owner_and_system(&dir).expect("restrict dir ACL");
+        let file_res = restrict_file_to_owner_and_system(&file).expect("restrict file ACL");
+        assert!(matches!(
+            dir_res,
+            AclOutcome::Applied | AclOutcome::UnsupportedFilesystem
+        ));
+        assert!(matches!(
+            file_res,
+            AclOutcome::Applied | AclOutcome::UnsupportedFilesystem
+        ));
+
+        assert_eq!(std::fs::read(&file).unwrap(), b"{}");
+        std::fs::write(&file, b"{\"ok\":true}").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"{\"ok\":true}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
