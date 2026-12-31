@@ -26,8 +26,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_BUFFER_PRECISION_8BPC_UNORM,
     D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT, D2D1_COLOR_SPACE_SRGB,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR,
     D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LAYER_PARAMETERS1,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
     D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
@@ -48,7 +49,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-    DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -61,8 +63,8 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GdiFlush,
     SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_WORDBREAK,
-    FF_DONTCARE, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP,
+    DT_WORDBREAK, FF_DONTCARE, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -383,6 +385,7 @@ struct TextCacheKey {
     size_tenths: u32,
     weight: u16,
     max_w_tenths: u32,
+    max_h_tenths: u32,
     line_height_tenths: u32,
     ellipsis: bool,
     align: TextAlign,
@@ -854,9 +857,10 @@ impl TextMeasurer for OverlayRenderer {
                 font_size_dp,
                 font_weight,
                 min_line_height_mult(font_family),
-                10_000.0,
-                100.0,
+                32_768.0,
+                200.0,
                 TextAlign::Left,
+                false,
                 false,
             ) {
                 let mut metrics = DWRITE_TEXT_METRICS::default();
@@ -893,9 +897,10 @@ impl TextMeasurer for OverlayRenderer {
                 font_size_dp,
                 font_weight,
                 min_line_height_mult(font_family),
-                10_000.0,
-                100.0,
+                32_768.0,
+                200.0,
                 TextAlign::Left,
+                false,
                 false,
             ) {
                 let mut out = Vec::with_capacity(ranges_u16.len());
@@ -1523,13 +1528,21 @@ unsafe fn draw_text_d2d(
     if cache.len() >= MAX_TEXT_CACHE {
         cache.clear();
     }
+    let is_marquee = run.scroll_offset_x_dp > 0.0;
+    let layout_w = if is_marquee {
+        run.rect.w.max(4096.0)
+    } else {
+        run.rect.w.max(1.0)
+    };
+    let layout_h = run.rect.h.max(1.0);
     let key = TextCacheKey {
         text_id: run.text_id,
         text_len: run.text.len(),
         font_family: run.font_family,
         size_tenths: (run.font_size_dp * 10.0).round() as u32,
         weight: run.font_weight,
-        max_w_tenths: (run.rect.w.max(1.0) * 10.0).round() as u32,
+        max_w_tenths: (layout_w * 10.0).round() as u32,
+        max_h_tenths: (layout_h * 10.0).round() as u32,
         line_height_tenths: (run.line_height_mult.max(1.0) * 10.0).round() as u32,
         ellipsis: run.ellipsis,
         align: run.align,
@@ -1543,10 +1556,11 @@ unsafe fn draw_text_d2d(
             run.font_size_dp,
             run.font_weight,
             run.line_height_mult,
-            run.rect.w.max(1.0),
-            run.rect.h.max(1.0),
+            layout_w,
+            layout_h,
             run.align,
             run.ellipsis,
+            !is_marquee,
         ) {
             let utf16_len = u32::try_from(run.text.encode_utf16().count()).unwrap_or(u32::MAX);
             cache.insert(
@@ -1556,7 +1570,8 @@ unsafe fn draw_text_d2d(
                     font_family: run.font_family,
                     size_tenths: (run.font_size_dp * 10.0).round() as u32,
                     weight: run.font_weight,
-                    max_w_tenths: (run.rect.w.max(1.0) * 10.0).round() as u32,
+                    max_w_tenths: (layout_w * 10.0).round() as u32,
+                    max_h_tenths: (layout_h * 10.0).round() as u32,
                     line_height_tenths: (run.line_height_mult.max(1.0) * 10.0).round() as u32,
                     ellipsis: run.ellipsis,
                     align: run.align,
@@ -1622,15 +1637,15 @@ unsafe fn draw_text_d2d(
     origin_props.startPoint.X = run.rect.x - run.scroll_offset_x_dp;
     origin_props.startPoint.Y = run.rect.y;
     let origin = origin_props.startPoint;
+    let draw_opts = if is_marquee {
+        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+    } else {
+        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+    };
     // SAFETY: Draws cached DirectWrite layout within active `BeginDraw`/`EndDraw`.
     unsafe {
         brush.SetColor(&to_d2d_color(run.color));
-        ctx.DrawTextLayout(
-            origin,
-            &entry.layout,
-            brush,
-            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-        );
+        ctx.DrawTextLayout(origin, &entry.layout, brush, draw_opts);
     }
 }
 
@@ -1647,6 +1662,7 @@ fn create_text_layout(
     max_h: f32,
     align: TextAlign,
     ellipsis: bool,
+    clip_trim: bool,
 ) -> Option<IDWriteTextLayout> {
     let family = resolved_fonts.family_pcwstr(font_family);
     // SAFETY: Creates DirectWrite text format with system-first fonts (zero bundled .ttf).
@@ -1673,11 +1689,26 @@ fn create_text_layout(
         let _ = format.SetTextAlignment(dwrite_align);
         let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         let _ = format.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
-        let _ = format.SetWordWrapping(if ellipsis {
-            DWRITE_WORD_WRAPPING_NO_WRAP
-        } else {
-            DWRITE_WORD_WRAPPING_WRAP
-        });
+        if ellipsis {
+            let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        } else if format
+            .SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)
+            .is_err()
+        {
+            let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        }
+        if clip_trim {
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            if let Ok(sign) = dwrite.CreateEllipsisTrimmingSign(&format) {
+                let _ = format.SetTrimming(&trimming, &sign);
+            } else {
+                let _ = format.SetTrimming(&trimming, None);
+            }
+        }
         let eff_mult = line_height_mult.max(min_line_height_mult(font_family));
         let line_h = font_size_dp.max(8.0) * eff_mult;
         let baseline_factor = if matches!(font_family, FontFamily::UiSerif) {
@@ -2557,8 +2588,10 @@ fn sw_draw_text_gdi(
         flags |= DT_SINGLELINE | DT_END_ELLIPSIS;
     } else if run.ellipsis {
         flags |= DT_SINGLELINE;
+    } else if scroll_px == 0 {
+        flags |= DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS;
     } else {
-        flags |= DT_WORDBREAK;
+        flags |= DT_SINGLELINE;
     }
 
     let stride = cache.dib_w as usize;

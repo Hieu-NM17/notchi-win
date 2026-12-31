@@ -645,16 +645,34 @@ pub fn build_scene_with_actions(
 }
 
 fn compute_frame_demand(state: &AppState, mono_s: f64) -> FrameDemand {
+    let hook_busy = state.integrations.antigravity_busy.is_some()
+        || state.integrations.opencode_busy.is_some()
+        || state.status_toast.as_ref().is_some_and(|t| t.busy);
+    let toast_wake = state
+        .status_toast
+        .as_ref()
+        .filter(|t| !t.busy && t.until_mono_s.is_finite() && t.until_mono_s > mono_s)
+        .map(|t| t.until_mono_s);
+
     if state.settings.reduced_motion {
-        if let Some(wake) = state.active_lyric.next_wakeup_s {
-            if wake.is_finite() && wake > mono_s {
-                return FrameDemand::WakeAt { mono_s: wake };
-            }
+        let lyric_wake = state
+            .active_lyric
+            .next_wakeup_s
+            .filter(|&w| w.is_finite() && w > mono_s);
+        let earliest = match (lyric_wake, toast_wake) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(wake) = earliest {
+            return FrameDemand::WakeAt { mono_s: wake };
         }
         return FrameDemand::Idle;
     }
     if state.springs.is_animating() || state.is_alert_preempt_active(mono_s) {
         return FrameDemand::Animate { fps: 60 };
+    }
+    if hook_busy {
+        return FrameDemand::Animate { fps: 24 };
     }
     let playing = state.media.as_ref().is_some_and(|m| m.is_playing);
     if playing && state.active_lyric.word_span_utf16.is_some() && !state.active_lyric.is_buffering {
@@ -671,7 +689,8 @@ fn compute_frame_demand(state: &AppState, mono_s: f64) -> FrameDemand {
                 && state.expanded
                 && state.active_tab == ActiveTab::Lyrics
             {
-                return FrameDemand::WakeAt { mono_s: wake };
+                let target = toast_wake.map_or(wake, |t| t.min(wake));
+                return FrameDemand::WakeAt { mono_s: target };
             }
         }
         return FrameDemand::Animate { fps: 8 };
@@ -679,10 +698,15 @@ fn compute_frame_demand(state: &AppState, mono_s: f64) -> FrameDemand {
     if !state.sm.sorted_surfaced_keys().is_empty() {
         return FrameDemand::Animate { fps: 4 };
     }
-    if let Some(wake) = state.active_lyric.next_wakeup_s {
-        if wake.is_finite() && wake > mono_s {
-            return FrameDemand::WakeAt { mono_s: wake };
-        }
+    let lyric_wake = state
+        .active_lyric
+        .next_wakeup_s
+        .filter(|&w| w.is_finite() && w > mono_s);
+    if let Some(wake) = match (lyric_wake, toast_wake) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    } {
+        return FrameDemand::WakeAt { mono_s: wake };
     }
     FrameDemand::Idle
 }
@@ -739,16 +763,56 @@ fn build_closed_scene(
     }
 
     if layout.mode == ClosedNotchMode::IdleMinimal {
+        if let Some(toast) = state.active_status_toast(mono_s) {
+            let dot_col = if toast.busy {
+                tokens.warning
+            } else if toast.ok {
+                tokens.success
+            } else {
+                tokens.error
+            };
+            let pulse = if toast.busy {
+                (((mono_s * 6.0).sin() * 0.5 + 0.5) * 140.0 + 115.0).round() as u8
+            } else {
+                255
+            };
+            emit.rrect(
+                Rect::new(body_x + 12.0, 14.0, 6.0, 6.0),
+                3.0,
+                dot_col.with_alpha(pulse),
+                None,
+                0.0,
+            );
+            let rect = Rect::new(body_x + 24.0, 7.0, (body_w - 36.0).max(40.0), 20.0);
+            emit.push_clip(ClipShape::Rect(rect));
+            emit.text(
+                "closed.toast",
+                &toast.message,
+                rect,
+                tokens.font_body,
+                11.0,
+                600,
+                if toast.ok {
+                    tokens.text_primary
+                } else {
+                    tokens.error_text
+                },
+                TextAlign::Left,
+                true,
+            );
+            emit.pop_clip();
+            return;
+        }
         emit.text(
             "closed.clock",
             &state.clock_label,
-            Rect::new(body_x + 12.0, 7.0, body_w - 40.0, 20.0),
+            Rect::new(body_x + 12.0, 7.0, (body_w - 40.0).max(20.0), 20.0),
             tokens.font_body,
             12.5,
             600,
             tokens.text_primary,
             TextAlign::Center,
-            false,
+            true,
         );
         // Subtle sleeping dot adopting active style inner accent (P7).
         emit.rrect(
@@ -842,7 +906,7 @@ fn build_closed_scene(
                     700,
                     tokens.on_accent_primary,
                     TextAlign::Center,
-                    false,
+                    true,
                 );
             }
             x += 24.0
@@ -890,10 +954,22 @@ fn build_closed_scene(
         x += 16.0;
     }
 
-    // Center content: AlertPreempt banner, Live Lyric line, or Clock.
+    // Center content: AlertPreempt banner, active hook toast, Live Lyric line, or Clock.
     let mid_x = x + 8.0;
+    let right_reserved =
+        10.0 + if layout.show_ring {
+            layout.ring_diameter_dp + 6.0
+        } else {
+            0.0
+        } + if layout.show_eq {
+            EQ_WIDTH_DP + 8.0
+        } else {
+            0.0
+        };
+    let center_avail_w = (body_x + body_w - right_reserved - mid_x).max(0.0);
+
     if let Some(ref alert_text) = layout.alert_text {
-        let rect = Rect::new(mid_x, 7.0, layout.lyric_box_w_dp, 20.0);
+        let rect = Rect::new(mid_x, 7.0, layout.lyric_box_w_dp.min(center_avail_w), 20.0);
         emit.push_clip(ClipShape::Rect(rect));
         emit.text(
             "closed.alert_text",
@@ -907,8 +983,30 @@ fn build_closed_scene(
             true,
         );
         emit.pop_clip();
+    } else if let Some(toast) = state.active_status_toast(mono_s) {
+        let rect = Rect::new(mid_x, 7.0, center_avail_w, 20.0);
+        emit.push_clip(ClipShape::Rect(rect));
+        emit.text(
+            "closed.toast_active",
+            &toast.message,
+            rect,
+            tokens.font_body,
+            11.0,
+            600,
+            if toast.busy {
+                tokens.warning
+            } else if toast.ok {
+                tokens.success_text
+            } else {
+                tokens.error_text
+            },
+            TextAlign::Left,
+            true,
+        );
+        emit.pop_clip();
     } else if layout.show_lyrics {
-        let lyric_rect = Rect::new(mid_x, 7.0, layout.lyric_box_w_dp, 20.0);
+        let box_w = layout.lyric_box_w_dp.min(center_avail_w);
+        let lyric_rect = Rect::new(mid_x, 7.0, box_w, 20.0);
         let fallback_title = state
             .media
             .as_ref()
@@ -923,11 +1021,12 @@ fn build_closed_scene(
         };
         let text_w =
             measurer.measure_text_width(0xC105_ED01, &line_text, tokens.font_body, 12.5, 600);
-        let scroll_x = if text_w > layout.lyric_box_w_dp && !state.settings.reduced_motion {
+        let should_scroll = text_w > box_w && !state.settings.reduced_motion;
+        let scroll_x = if should_scroll {
             if state.active_lyric.word_span_utf16.is_some() {
                 state.springs.lyric_pan_x.value as f32
             } else {
-                let overflow = text_w - layout.lyric_box_w_dp;
+                let overflow = text_w - box_w;
                 let elapsed = (mono_s - state.active_lyric_line_changed_mono_s).max(0.0);
                 if elapsed < 0.6 {
                     0.0
@@ -952,12 +1051,12 @@ fn build_closed_scene(
             } else {
                 tokens.text_primary
             },
-            align: if text_w <= layout.lyric_box_w_dp {
+            align: if text_w <= box_w {
                 TextAlign::Center
             } else {
                 TextAlign::Left
             },
-            ellipsis: false,
+            ellipsis: text_w > box_w && state.settings.reduced_motion,
             highlight_span_utf16: if state.active_lyric.is_buffering {
                 None
             } else {
@@ -972,13 +1071,13 @@ fn build_closed_scene(
         emit.text(
             "closed.clock_agents",
             &state.clock_label,
-            Rect::new(mid_x, 7.0, 44.0, 20.0),
+            Rect::new(mid_x, 7.0, 44.0_f32.min(center_avail_w), 20.0),
             tokens.font_body,
             12.0,
             600,
             tokens.text_primary,
             TextAlign::Center,
-            false,
+            true,
         );
     }
 
@@ -1803,6 +1902,7 @@ fn build_tab_notchi(
         );
 
         let branch = rec.git_branch.as_deref().unwrap_or("main");
+        let jump_rect = Rect::new(rect.right() - 104.0, y, 104.0, MIN_HIT_TARGET_DP);
         emit.text(
             "session.title",
             format!(
@@ -1811,7 +1911,12 @@ fn build_tab_notchi(
                 rec.workspace_label,
                 branch
             ),
-            Rect::new(rect.x + 28.0, y + 4.0, rect.w - 140.0, 20.0),
+            Rect::new(
+                rect.x + 28.0,
+                y + 4.0,
+                (jump_rect.x - (rect.x + 28.0) - 8.0).max(0.0),
+                20.0,
+            ),
             tokens.font_display,
             12.0,
             700,
@@ -1819,7 +1924,6 @@ fn build_tab_notchi(
             TextAlign::Left,
             true,
         );
-        let jump_rect = Rect::new(rect.right() - 104.0, y, 104.0, MIN_HIT_TARGET_DP);
         emit.button(
             tokens,
             jump_rect,
@@ -1857,10 +1961,16 @@ fn build_tab_notchi(
             } else {
                 format!("Waiting permission: {msg}")
             };
+            let dismiss_x = banner.right() - 74.0;
             emit.text(
                 "notchi.perm_banner",
                 truncate_grapheme_ellipsis(&label, 42),
-                Rect::new(banner.x + 10.0, banner.y + 11.0, banner.w - 92.0, 20.0),
+                Rect::new(
+                    banner.x + 10.0,
+                    banner.y + 11.0,
+                    (dismiss_x - (banner.x + 10.0) - 8.0).max(0.0),
+                    20.0,
+                ),
                 tokens.font_body,
                 11.0,
                 600,
@@ -1870,12 +1980,7 @@ fn build_tab_notchi(
             );
             emit.button(
                 tokens,
-                Rect::new(
-                    banner.right() - 74.0,
-                    banner.y + 8.0,
-                    64.0,
-                    MIN_HIT_TARGET_DP,
-                ),
+                Rect::new(dismiss_x, banner.y + 8.0, 64.0, MIN_HIT_TARGET_DP),
                 "Dismiss",
                 tokens.error,
                 None,
@@ -1899,7 +2004,7 @@ fn build_tab_notchi(
             emit.text(
                 "notchi.long_wait",
                 "Long wait (>15 s) — check terminal/IDE",
-                Rect::new(hint.x + 8.0, hint.y + 4.0, hint.w - 16.0, 18.0),
+                Rect::new(hint.x + 8.0, hint.y + 4.0, (hint.w - 16.0).max(0.0), 18.0),
                 tokens.font_body,
                 10.5,
                 500,
@@ -1951,7 +2056,12 @@ fn build_tab_notchi(
                 ActivityKind::QuestionPrompt { .. } => ("ASK", tokens.warning),
                 ActivityKind::Error => ("ERR", tokens.error_text),
             };
-            let row = Rect::new(feed_rect.x + 8.0, row_y, feed_rect.w - 20.0, 24.0);
+            let row = Rect::new(
+                feed_rect.x + 8.0,
+                row_y,
+                (feed_rect.w - 20.0).max(0.0),
+                24.0,
+            );
             if idx > 0 && tokens.border_card.is_some() {
                 emit.rrect(
                     Rect::new(row.x, row.y, row.w, 1.0),
@@ -1983,7 +2093,7 @@ fn build_tab_notchi(
             emit.text(
                 "feed.summary",
                 &entry.summary,
-                Rect::new(row.x + 56.0, row.y + 3.0, row.w - 58.0, 18.0),
+                Rect::new(row.x + 56.0, row.y + 3.0, (row.w - 58.0).max(0.0), 18.0),
                 tokens.font_body,
                 11.0,
                 400,
@@ -2014,7 +2124,7 @@ fn build_tab_notchi(
                 400,
                 tokens.text_dim,
                 TextAlign::Center,
-                false,
+                true,
             );
         }
         if max_scroll > 0.5 {
@@ -2042,7 +2152,7 @@ fn build_tab_notchi(
             500,
             tokens.text_muted,
             TextAlign::Center,
-            false,
+            true,
         );
     }
 
@@ -2053,7 +2163,23 @@ fn build_tab_notchi(
         rect.w,
         MIN_HIT_TARGET_DP,
     );
-    let oc_rollup = notchi_protocol::CostRollup::compute_rollup(
+    let today_rollup = notchi_protocol::CostRollup::compute_rollup(
+        &state.usage_records,
+        &state.pricing,
+        notchi_protocol::CostWindow::Today,
+        state.now_epoch_ms,
+        None,
+        None,
+    );
+    let ag_today = notchi_protocol::CostRollup::compute_rollup(
+        &state.usage_records,
+        &state.pricing,
+        notchi_protocol::CostWindow::Today,
+        state.now_epoch_ms,
+        Some(AgentProvider::Antigravity),
+        None,
+    );
+    let oc_today = notchi_protocol::CostRollup::compute_rollup(
         &state.usage_records,
         &state.pricing,
         notchi_protocol::CostWindow::Today,
@@ -2061,10 +2187,30 @@ fn build_tab_notchi(
         Some(AgentProvider::OpenCode),
         None,
     );
-    let footer_txt = if let Some(usd) = oc_rollup.total_cost_usd {
-        format!("Today · OpenCode ${usd:.2} · Antigravity Tokens N/A")
+    let ag_usd = (!ag_today.activity_only)
+        .then_some(ag_today.total_cost_usd)
+        .flatten();
+    let oc_usd = (!oc_today.activity_only && oc_today.record_count > 0)
+        .then_some(oc_today.total_cost_usd)
+        .flatten();
+    let footer_txt = if !today_rollup.activity_only {
+        let tok = fmt_compact_tokens(today_rollup.total_tokens());
+        match (ag_usd, oc_usd) {
+            (Some(a), Some(o)) => {
+                let total = today_rollup.total_cost_usd.unwrap_or(a + o);
+                format!("Today · Total ${total:.2} (AG ${a:.2} · OC ${o:.2}) · {tok} tok")
+            }
+            (Some(a), None) => format!("Today · Antigravity ${a:.2} · {tok} tok"),
+            (None, Some(o)) => format!("Today · OpenCode ${o:.2} · {tok} tok"),
+            (None, None) => format!("Today · {tok} tok"),
+        }
+    } else if today_rollup.total_tool_calls > 0 {
+        format!(
+            "Today · {} tool calls · Tokens N/A",
+            today_rollup.total_tool_calls
+        )
     } else {
-        "Today · OpenCode — · Antigravity Tokens N/A".to_owned()
+        "Today · No usage recorded yet".to_owned()
     };
     emit.button(
         tokens,
@@ -2485,16 +2631,26 @@ fn build_tab_lyrics(
         } else {
             "No lyrics for this song"
         };
+        let empty_y = if state.lyrics_loading {
+            col_rect.y + (col_rect.h - 26.0) * 0.5
+        } else {
+            col_rect.y + col_rect.h * 0.5 - 14.0
+        };
         emit.text(
             "lyrics.empty",
             msg,
-            col_rect,
+            Rect::new(
+                col_rect.x + 8.0,
+                empty_y,
+                (col_rect.w - 16.0).max(0.0),
+                26.0,
+            ),
             tokens.font_display,
             13.5,
             500,
             tokens.text_muted,
             TextAlign::Center,
-            false,
+            true,
         );
         if !state.lyrics_loading {
             emit.button(
@@ -2758,8 +2914,8 @@ fn build_tab_usage(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &AppSta
     y += 32.0;
 
     let rollup = state.compute_usage_rollup(state.now_epoch_ms);
-    let ag_mode = state.usage_provider_filter == Some(AgentProvider::Antigravity)
-        || (rollup.activity_only && state.usage_provider_filter != Some(AgentProvider::OpenCode));
+    let ag_mode =
+        rollup.activity_only && state.usage_provider_filter != Some(AgentProvider::OpenCode);
 
     // Summary hero card (72 dp tall to hold 22 dp Cambria/UiSansDisplay w/ vi-VN headroom!).
     let hero = Rect::new(rect.x, y, rect.w, 72.0);
@@ -2797,10 +2953,15 @@ fn build_tab_usage(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &AppSta
         let usd_label = rollup
             .total_cost_usd
             .map_or_else(|| "—".to_owned(), |u| format!("${u:.2}"));
+        let hero_title = match state.usage_provider_filter {
+            None => "Total Spend",
+            Some(AgentProvider::Antigravity) => "Antigravity Spend",
+            Some(AgentProvider::OpenCode) => "OpenCode Spend",
+        };
         emit.text_lh(
             "usage.oc_cost",
-            format!("OpenCode Spend: {usd_label}"),
-            Rect::new(hero.x + 14.0, hero.y + 8.0, hero.w - 28.0, 34.0),
+            format!("{hero_title}: {usd_label}"),
+            Rect::new(hero.x + 14.0, hero.y + 8.0, (hero.w - 28.0).max(0.0), 34.0),
             tokens.font_hero,
             22.0,
             700,
@@ -2812,14 +2973,16 @@ fn build_tab_usage(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &AppSta
         emit.text_lh(
             "usage.oc_tokens",
             format!(
-                "{} tokens  ·  in {}  out {}  cache {}  ·  {} sessions",
-                rollup.total_tokens(),
-                rollup.total_input_tokens,
-                rollup.total_output_tokens,
-                rollup.total_cache_read_tokens + rollup.total_cache_write_tokens,
+                "{} tok  ·  in {}  out {}  cache {}  ·  {} sess",
+                fmt_compact_tokens(rollup.total_tokens()),
+                fmt_compact_tokens(rollup.total_input_tokens),
+                fmt_compact_tokens(rollup.total_output_tokens),
+                fmt_compact_tokens(
+                    rollup.total_cache_read_tokens + rollup.total_cache_write_tokens
+                ),
                 rollup.session_count
             ),
-            Rect::new(hero.x + 14.0, hero.y + 44.0, hero.w - 28.0, 20.0),
+            Rect::new(hero.x + 14.0, hero.y + 44.0, (hero.w - 28.0).max(0.0), 20.0),
             tokens.font_mono,
             9.5,
             500,
@@ -2862,7 +3025,7 @@ fn build_tab_usage(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &AppSta
             tokens.line_height_body,
             tokens.text_primary,
             TextAlign::Left,
-            false,
+            true,
         );
     } else {
         let total = rollup.total_tokens().max(1) as f32;
@@ -2898,7 +3061,7 @@ fn build_tab_usage(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &AppSta
             tokens.line_height_body,
             tokens.text_primary,
             TextAlign::Left,
-            false,
+            true,
         );
         let non_empty = buckets.iter().filter(|(v, _, _)| *v > 0.0).count();
         let total_gap = tokens.chart_segment_gap_dp * non_empty.saturating_sub(1) as f32;
@@ -2939,7 +3102,7 @@ fn build_tab_usage(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &AppSta
                 tokens.line_height_body,
                 tokens.text_muted,
                 TextAlign::Left,
-                false,
+                true,
             );
             lx += 92.0;
         }
@@ -3011,7 +3174,7 @@ fn build_tab_usage(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &AppSta
     );
     y += 42.0;
 
-    // Top-5 model breakdown table.
+    // Top-5 model breakdown table (strictly disjoint columns with ellipsis).
     let tbl_h = (rect.bottom() - y).max(28.0);
     let tbl = Rect::new(rect.x, y, rect.w, tbl_h);
     emit.card(tbl, tokens.radius_well_dp, tokens.surface_well, tokens);
@@ -3019,6 +3182,9 @@ fn build_tab_usage(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &AppSta
         rect: tbl,
         radius_dp: tokens.radius_well_dp,
     });
+    let tok_x = tbl.right() - 196.0;
+    let usd_x = tbl.right() - 92.0;
+    let name_w = (tok_x - (tbl.x + 12.0) - 8.0).max(40.0);
     let mut ry = tbl.y + 5.0;
     for (idx, model) in rollup.by_model.iter().take(5).enumerate() {
         if idx > 0 {
@@ -3032,8 +3198,8 @@ fn build_tab_usage(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &AppSta
         }
         emit.text_lh(
             "usage.model_name",
-            &model.model,
-            Rect::new(tbl.x + 12.0, ry, 210.0, 16.0),
+            short_model_display_name(&model.model),
+            Rect::new(tbl.x + 12.0, ry, name_w, 16.0),
             tokens.font_mono,
             10.0,
             600,
@@ -3044,27 +3210,27 @@ fn build_tab_usage(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &AppSta
         );
         emit.text_lh(
             "usage.model_tok",
-            format!("{} tok", model.total_tokens()),
-            Rect::new(tbl.x + 230.0, ry, 100.0, 16.0),
+            format!("{} tok", fmt_compact_tokens(model.total_tokens())),
+            Rect::new(tok_x, ry, 96.0, 16.0),
             tokens.font_mono,
             10.0,
             500,
             tokens.line_height_body,
             tokens.text_muted,
             TextAlign::Right,
-            false,
+            true,
         );
         emit.text_lh(
             "usage.model_usd",
             format!("${:.3}", model.cost_usd),
-            Rect::new(tbl.right() - 88.0, ry, 76.0, 16.0),
+            Rect::new(usd_x, ry, 80.0, 16.0),
             tokens.font_mono,
             10.0,
             600,
             tokens.line_height_body,
             tokens.success_text,
             TextAlign::Right,
-            false,
+            true,
         );
         ry += 17.5;
     }
@@ -3078,7 +3244,7 @@ fn build_tab_usage(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &AppSta
             400,
             tokens.text_dim,
             TextAlign::Center,
-            false,
+            true,
         );
     }
     emit.pop_clip();
@@ -3202,7 +3368,7 @@ fn build_tab_settings(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &App
         emit.text_lh(
             style.full_label(),
             style.full_label(),
-            Rect::new(tile.x + 10.0, tile.y + 55.0, tile.w - 32.0, 16.0),
+            Rect::new(tile.x + 10.0, tile.y + 54.0, tile.w - 32.0, 16.0),
             tokens.font_body,
             10.5,
             700,
@@ -3218,7 +3384,7 @@ fn build_tab_settings(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &App
         emit.text_lh(
             subtitle,
             subtitle,
-            Rect::new(tile.x + 10.0, tile.y + 70.0, tile.w - 20.0, 14.0),
+            Rect::new(tile.x + 10.0, tile.y + 71.0, tile.w - 20.0, 14.0),
             tokens.font_body,
             9.0,
             500,
@@ -3263,7 +3429,12 @@ fn build_tab_settings(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &App
 
     // Antigravity Hooks section.
     let ag_y = integ_card.y + 8.0;
-    let ag_led = health_led_color(tokens, state.integrations.antigravity_health);
+    let ag_busy = state.integrations.antigravity_busy.as_deref();
+    let ag_led = if ag_busy.is_some() {
+        tokens.warning
+    } else {
+        health_led_color(tokens, state.integrations.antigravity_health)
+    };
     emit.rrect(
         Rect::new(integ_card.x + 10.0, ag_y + 8.0, 8.0, 8.0),
         4.0,
@@ -3271,10 +3442,12 @@ fn build_tab_settings(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &App
         None,
         0.0,
     );
+    let ag_install_x = integ_card.right() - 252.0;
+    let ag_title_w = (ag_install_x - (integ_card.x + 24.0) - 8.0).max(0.0);
     emit.text_lh(
         "settings.ag_title",
         "Antigravity Hooks",
-        Rect::new(integ_card.x + 24.0, ag_y + 4.0, 150.0, 18.0),
+        Rect::new(integ_card.x + 24.0, ag_y + 4.0, ag_title_w, 18.0),
         tokens.font_body,
         11.0,
         700,
@@ -3283,14 +3456,27 @@ fn build_tab_settings(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &App
         TextAlign::Left,
         true,
     );
+    let ag_testing = ag_busy.is_some_and(|m| m.to_ascii_lowercase().contains("test"));
     emit.button(
         tokens,
-        Rect::new(integ_card.right() - 252.0, ag_y, 94.0, MIN_HIT_TARGET_DP),
-        "Install / Repair",
-        tokens.accent_primary,
+        Rect::new(ag_install_x, ag_y, 94.0, MIN_HIT_TARGET_DP),
+        if ag_busy.is_some() && !ag_testing {
+            "Working…"
+        } else {
+            "Install / Repair"
+        },
+        if ag_busy.is_some() && !ag_testing {
+            tokens.warning
+        } else {
+            tokens.accent_primary
+        },
         None,
         0.0,
-        tokens.on_accent_primary,
+        if ag_busy.is_some() && !ag_testing {
+            tokens.on_warning
+        } else {
+            tokens.on_accent_primary
+        },
         9.5,
         tokens.radius_button_dp,
         false,
@@ -3299,11 +3485,27 @@ fn build_tab_settings(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &App
     emit.button(
         tokens,
         Rect::new(integ_card.right() - 152.0, ag_y, 70.0, MIN_HIT_TARGET_DP),
-        "Test Hook",
-        tokens.surface_chip,
-        Some(tokens.outline_interactive),
+        if ag_testing {
+            "Testing…"
+        } else {
+            "Test Hook"
+        },
+        if ag_testing {
+            tokens.warning_container
+        } else {
+            tokens.surface_chip
+        },
+        Some(if ag_testing {
+            tokens.warning
+        } else {
+            tokens.outline_interactive
+        }),
         1.0,
-        tokens.text_primary,
+        if ag_testing {
+            tokens.on_warning_container
+        } else {
+            tokens.text_primary
+        },
         9.5,
         tokens.radius_button_dp,
         false,
@@ -3322,11 +3524,17 @@ fn build_tab_settings(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &App
         false,
         UiAction::UninstallAntigravityHooks,
     );
-    if state.integrations.stale_antigravity_cli_warning {
+    let ag_sub_rect = Rect::new(
+        integ_card.x + 10.0,
+        ag_y + 28.0,
+        (integ_card.w - 20.0).max(0.0),
+        16.0,
+    );
+    if let Some(busy_msg) = ag_busy {
         emit.text_lh(
-            "settings.ag_cli_warn",
-            "Warning: stale antigravity-cli/hooks.json shadow entry detected",
-            Rect::new(integ_card.x + 10.0, ag_y + 28.0, integ_card.w - 20.0, 16.0),
+            "settings.ag_busy",
+            busy_msg,
+            ag_sub_rect,
             tokens.font_body,
             9.5,
             600,
@@ -3335,24 +3543,74 @@ fn build_tab_settings(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &App
             TextAlign::Left,
             true,
         );
-    } else if let Some(ref res) = state.integrations.last_test_hook_result {
+    } else if state.integrations.stale_antigravity_cli_warning {
         emit.text_lh(
-            "settings.ag_test_res",
-            res,
-            Rect::new(integ_card.x + 10.0, ag_y + 28.0, integ_card.w - 20.0, 16.0),
-            tokens.font_mono,
+            "settings.ag_cli_warn",
+            "Warning: stale antigravity-cli/hooks.json shadow entry detected",
+            ag_sub_rect,
+            tokens.font_body,
             9.5,
-            500,
+            600,
             tokens.line_height_body,
-            tokens.success_text,
+            tokens.warning,
             TextAlign::Left,
             true,
         );
+    } else if let Some((ok, ref fb)) = state.integrations.antigravity_feedback {
+        let base = health_label(state.integrations.antigravity_health);
+        emit.text_lh(
+            "settings.ag_feedback",
+            format!("{base} · {fb}"),
+            ag_sub_rect,
+            tokens.font_body,
+            9.5,
+            500,
+            tokens.line_height_body,
+            if ok {
+                if state.integrations.antigravity_health == notchi_protocol::HookHealth::Healthy {
+                    tokens.success_text
+                } else {
+                    tokens.text_muted
+                }
+            } else {
+                tokens.error_text
+            },
+            TextAlign::Left,
+            true,
+        );
+    } else if state.integrations.antigravity_health == notchi_protocol::HookHealth::Healthy {
+        if let Some(ref res) = state.integrations.last_test_hook_result {
+            emit.text_lh(
+                "settings.ag_test_res",
+                res,
+                ag_sub_rect,
+                tokens.font_mono,
+                9.5,
+                500,
+                tokens.line_height_body,
+                tokens.success_text,
+                TextAlign::Left,
+                true,
+            );
+        } else {
+            emit.text_lh(
+                "settings.ag_sub",
+                health_label(state.integrations.antigravity_health),
+                ag_sub_rect,
+                tokens.font_body,
+                9.5,
+                400,
+                tokens.line_height_body,
+                tokens.text_muted,
+                TextAlign::Left,
+                true,
+            );
+        }
     } else {
         emit.text_lh(
             "settings.ag_sub",
             health_label(state.integrations.antigravity_health),
-            Rect::new(integ_card.x + 10.0, ag_y + 28.0, integ_card.w - 20.0, 16.0),
+            ag_sub_rect,
             tokens.font_body,
             9.5,
             400,
@@ -3379,7 +3637,12 @@ fn build_tab_settings(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &App
 
     // OpenCode Plugin section (split UninstallOpenCodePlugin!).
     let oc_y = integ_card.y + 70.0;
-    let oc_led = health_led_color(tokens, state.integrations.opencode_health);
+    let oc_busy = state.integrations.opencode_busy.as_deref();
+    let oc_led = if oc_busy.is_some() {
+        tokens.warning
+    } else {
+        health_led_color(tokens, state.integrations.opencode_health)
+    };
     emit.rrect(
         Rect::new(integ_card.x + 10.0, oc_y + 8.0, 8.0, 8.0),
         4.0,
@@ -3387,13 +3650,15 @@ fn build_tab_settings(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &App
         None,
         0.0,
     );
+    let oc_install_x = integ_card.right() - 176.0;
+    let oc_title_w = (oc_install_x - (integ_card.x + 24.0) - 8.0).max(0.0);
     emit.text_lh(
         "settings.oc_title",
         format!(
             "OpenCode Plugin ({})",
             state.integrations.opencode_detected_version
         ),
-        Rect::new(integ_card.x + 24.0, oc_y + 4.0, 200.0, 18.0),
+        Rect::new(integ_card.x + 24.0, oc_y + 4.0, oc_title_w, 18.0),
         tokens.font_body,
         11.0,
         700,
@@ -3404,12 +3669,24 @@ fn build_tab_settings(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &App
     );
     emit.button(
         tokens,
-        Rect::new(integ_card.right() - 176.0, oc_y, 94.0, MIN_HIT_TARGET_DP),
-        "Install / Repair",
-        tokens.accent_primary,
+        Rect::new(oc_install_x, oc_y, 94.0, MIN_HIT_TARGET_DP),
+        if oc_busy.is_some() {
+            "Working…"
+        } else {
+            "Install / Repair"
+        },
+        if oc_busy.is_some() {
+            tokens.warning
+        } else {
+            tokens.accent_primary
+        },
         None,
         0.0,
-        tokens.on_accent_primary,
+        if oc_busy.is_some() {
+            tokens.on_warning
+        } else {
+            tokens.on_accent_primary
+        },
         9.5,
         tokens.radius_button_dp,
         false,
@@ -3458,20 +3735,40 @@ fn build_tab_settings(emit: &mut SceneEmitter, tokens: &ThemeTokens, state: &App
         );
         mx += 56.0;
     }
+    let (oc_sub_text, oc_sub_color) = if let Some(busy_msg) = oc_busy {
+        (busy_msg.to_owned(), tokens.warning)
+    } else if let Some((ok, ref fb)) = state.integrations.opencode_feedback {
+        let base = health_label(state.integrations.opencode_health);
+        let col = if ok {
+            if state.integrations.opencode_health == notchi_protocol::HookHealth::Healthy {
+                tokens.success_text
+            } else {
+                tokens.text_muted
+            }
+        } else {
+            tokens.error_text
+        };
+        (format!("{base} · {fb}"), col)
+    } else {
+        (
+            health_label(state.integrations.opencode_health).to_owned(),
+            tokens.text_muted,
+        )
+    };
     emit.text_lh(
         "settings.oc_sub",
-        health_label(state.integrations.opencode_health),
+        oc_sub_text,
         Rect::new(
             mx + 6.0,
             oc_y + 34.0,
-            (integ_card.right() - mx - 16.0).max(40.0),
+            (integ_card.right() - mx - 16.0).max(0.0),
             16.0,
         ),
         tokens.font_body,
         9.5,
-        400,
+        if oc_busy.is_some() { 600 } else { 400 },
         tokens.line_height_body,
-        tokens.text_muted,
+        oc_sub_color,
         TextAlign::Right,
         true,
     );
@@ -3702,7 +3999,7 @@ fn draw_toggle_row(
     emit.text_lh(
         label,
         label,
-        Rect::new(x + 2.0, y + 5.0, (w - 46.0).max(40.0), 18.0),
+        Rect::new(x + 2.0, y + 5.0, (w - 46.0).max(0.0), 18.0),
         tokens.font_body,
         10.5,
         500,
@@ -3839,6 +4136,24 @@ const fn sky_mode_label(mode: SkyMode) -> &'static str {
 fn fmt_mmss(sec: f64) -> String {
     let total = sec.max(0.0).floor() as u64;
     format!("{}:{:02}", total / 60, total % 60)
+}
+
+fn fmt_compact_tokens(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.2}B", n as f64 / 1_000_000_000.0)
+    } else if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else if n >= 1_000 {
+        format!("{},{:03}", n / 1_000, n % 1_000)
+    } else {
+        n.to_string()
+    }
+}
+
+fn short_model_display_name(raw: &str) -> &str {
+    raw.strip_prefix("models/").unwrap_or(raw)
 }
 
 #[cfg(test)]
@@ -4163,7 +4478,7 @@ mod tests {
         let usage_scene = build_scene(&st, &measurer(), 1.0, 12.0);
         let texts = all_text(&usage_scene);
         assert!(texts.iter().any(|t| t.contains("OpenCode Spend: $4.50")));
-        assert!(texts.iter().any(|t| t.contains("1100000 tokens")));
+        assert!(texts.iter().any(|t| t.contains("1.10M tok")));
         assert!(texts.iter().any(|t| t.contains("claude-sonnet-4")));
     }
 
@@ -4519,5 +4834,228 @@ mod tests {
         // Immediate upward scroll responds on the very first wheel notch (zero dead zone!).
         st.apply_action(UiAction::ScrollVertical { delta_dp: -10.0 }, 0.0);
         assert!((st.settings_scroll_dp - 138.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn all_tabs_and_styles_have_disjoint_text_bounds() {
+        fn rects_overlap(a: Rect, b: Rect) -> bool {
+            if a.w <= 0.0 || a.h <= 0.0 || b.w <= 0.0 || b.h <= 0.0 {
+                return false;
+            }
+            let eps = 0.5_f32;
+            a.x + eps < b.right()
+                && b.x + eps < a.right()
+                && a.y + eps < b.bottom()
+                && b.y + eps < a.bottom()
+        }
+
+        let long_model =
+            "anthropic/claude-sonnet-4-20250514-ultra-long-unspaced-model-identifier-0123456789";
+        let long_title = "Very Long YouTube Official Music Video Title Without Any Short Break (4K Remastered) | Channel Name Official";
+
+        for style in DesignStyle::ALL {
+            let mut st = AppState::new(1920.0, 1.0);
+            st.settings.design_style = style;
+            st.now_epoch_ms = 1_760_000_000_000;
+            st.media = Some(MediaSnapshot {
+                track_key: "yt|test".to_owned(),
+                app_id: "chrome.exe".to_owned(),
+                title: long_title.to_owned(),
+                artist: "Very Long Official Channel Name".to_owned(),
+                album: None,
+                duration_s: 315.0,
+                position_s: 42.0,
+                position_updated_mono_s: 1.0,
+                is_playing: true,
+                playback_rate: 1.0,
+                kind: notchi_protocol::MediaKind::Audio,
+                controls: notchi_protocol::MediaControls::default(),
+                art_width: 320,
+                art_height: 180,
+                art_image_key: None,
+                video_id: None,
+            });
+            st.usage_records.push(UsageRecord {
+                provider: AgentProvider::Antigravity,
+                session_id: "ag-long".to_owned(),
+                message_id: Some("ag:1".to_owned()),
+                model: Some(long_model.to_owned()),
+                ts_ms: st.now_epoch_ms - 1_000,
+                input_tokens: 123_456_789,
+                output_tokens: 98_765_432,
+                cache_read_tokens: 555_555_555,
+                cache_write_tokens: 11_111_111,
+                reported_cost_usd: None,
+                tokens_available: true,
+                tool_calls: 42,
+            });
+            st.set_status_toast(
+                true,
+                true,
+                "Installing hooks & plugin — please wait…",
+                1.0,
+                10.0,
+            );
+            st.ingest_envelope(
+                &HookEnvelope {
+                    v: 1,
+                    provider: AgentProvider::OpenCode,
+                    session_id: "oc-very-long-session-name-0123456789".to_owned(),
+                    event: EventKind::PermissionAsked,
+                    ts_ms: st.now_epoch_ms,
+                    cwd: Some("C:\\Users\\Dev\\VeryLongWorkspaceName".to_owned()),
+                    model: Some(long_model.to_owned()),
+                    prompt_snippet: None,
+                    tool_name: Some("super_long_tool_name".to_owned()),
+                    tool_category: Some(ToolCategory::Exec),
+                    tool_call_id: Some("p1".to_owned()),
+                    tool_input_summary: Some(
+                        "echo a very very very long command line that must truncate cleanly"
+                            .to_owned(),
+                    ),
+                    error: None,
+                    subagent: None,
+                    hook_pid: None,
+                    daemon_started_ms: None,
+                    confidence: Confidence::Exact,
+                    usage_hint: None,
+                },
+                1.0,
+            );
+
+            // Closed notch check.
+            st.expanded = false;
+            st.springs.snap_all();
+            let closed = build_scene_with_actions(&st, &measurer(), 1.0, 12.0);
+            assert!(closed.scene.has_balanced_clips());
+            let closed_runs: Vec<&TextRun> = closed
+                .scene
+                .primitives
+                .iter()
+                .filter_map(|p| match p {
+                    ScenePrimitive::TextRun(t) => Some(t),
+                    _ => None,
+                })
+                .collect();
+            for i in 0..closed_runs.len() {
+                for j in (i + 1)..closed_runs.len() {
+                    assert!(
+                        !rects_overlap(closed_runs[i].rect, closed_runs[j].rect),
+                        "closed ({style:?}) text overlap: {:?} vs {:?}",
+                        closed_runs[i].text,
+                        closed_runs[j].text
+                    );
+                }
+            }
+
+            // Expanded tabs check.
+            st.apply_action(UiAction::Expand, 1.0);
+            for tab in ActiveTab::ALL {
+                st.apply_action(UiAction::SwitchTab(tab), 1.0);
+                st.springs.snap_all();
+                let built = build_scene_with_actions(&st, &measurer(), 1.0, 12.0);
+                assert!(built.scene.has_balanced_clips());
+                let runs: Vec<&TextRun> = built
+                    .scene
+                    .primitives
+                    .iter()
+                    .filter_map(|p| match p {
+                        ScenePrimitive::TextRun(t) => Some(t),
+                        _ => None,
+                    })
+                    .collect();
+                for i in 0..runs.len() {
+                    for j in (i + 1)..runs.len() {
+                        assert!(
+                            !rects_overlap(runs[i].rect, runs[j].rect),
+                            "tab {tab:?} ({style:?}) text overlap: {:?} ({:?}) vs {:?} ({:?})",
+                            runs[i].text,
+                            runs[i].rect,
+                            runs[j].text,
+                            runs[j].rect
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_spend_and_uninstall_status_refresh_immediately() {
+        let mut st = AppState::new(1920.0, 1.0);
+        st.now_epoch_ms = 1_760_000_000_000;
+        st.usage_records.push(UsageRecord {
+            provider: AgentProvider::Antigravity,
+            session_id: "ag-hist".to_owned(),
+            message_id: Some("ag:hist:1".to_owned()),
+            model: Some("gemini-4-neon-high".to_owned()),
+            ts_ms: st.now_epoch_ms - 10_000,
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reported_cost_usd: None,
+            tokens_available: true,
+            tool_calls: 2,
+        });
+        st.apply_action(UiAction::Expand, 1.0);
+        st.apply_action(UiAction::SwitchTab(ActiveTab::Usage), 1.0);
+        st.springs.snap_all();
+        let all_scene = build_scene(&st, &measurer(), 1.0, 12.0);
+        assert!(all_text(&all_scene)
+            .iter()
+            .any(|t| t.contains("Total Spend: $2.50")));
+
+        st.apply_action(
+            UiAction::SetUsageProvider(Some(AgentProvider::Antigravity)),
+            1.0,
+        );
+        let ag_scene = build_scene(&st, &measurer(), 1.0, 12.0);
+        assert!(all_text(&ag_scene)
+            .iter()
+            .any(|t| t.contains("Antigravity Spend: $2.50")));
+
+        // Seed an active Antigravity session and stale Pass test result, then uninstall.
+        st.ingest_envelope(
+            &HookEnvelope {
+                v: 1,
+                provider: AgentProvider::Antigravity,
+                session_id: "ag-live".to_owned(),
+                event: EventKind::Thinking,
+                ts_ms: st.now_epoch_ms,
+                cwd: Some("C:\\repo".to_owned()),
+                model: None,
+                prompt_snippet: None,
+                tool_name: None,
+                tool_category: None,
+                tool_call_id: None,
+                tool_input_summary: None,
+                error: None,
+                subagent: None,
+                hook_pid: None,
+                daemon_started_ms: None,
+                confidence: Confidence::Exact,
+                usage_hint: None,
+            },
+            1.0,
+        );
+        assert!(!st.sm.sessions.is_empty());
+        st.integrations.antigravity_health = notchi_protocol::HookHealth::Missing;
+        st.integrations.last_test_hook_result = Some("Pass (1.2 ms)".to_owned());
+        st.apply_action(UiAction::SwitchTab(ActiveTab::Settings), 1.0);
+        st.springs.snap_all();
+        let missing_scene = build_scene(&st, &measurer(), 1.0, 12.0);
+        let missing_texts = all_text(&missing_scene);
+        assert!(missing_texts.contains(&"Not installed"));
+        assert!(!missing_texts.iter().any(|t| t.contains("Pass (1.2 ms)")));
+
+        st.apply_action(UiAction::UninstallAntigravityHooks, 1.0);
+        assert!(st.sm.sessions.is_empty());
+        assert!(st.integrations.last_test_hook_result.is_none());
+        assert!(st.integrations.antigravity_busy.is_some());
+        let busy_scene = build_scene(&st, &measurer(), 1.0, 12.0);
+        assert!(all_text(&busy_scene)
+            .iter()
+            .any(|t| t.contains("Uninstalling hooks…")));
     }
 }

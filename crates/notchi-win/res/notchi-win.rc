@@ -4,8 +4,8 @@
 1 RT_MANIFEST "notchi-win.manifest"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0,3,0,0
-PRODUCTVERSION 0,3,0,0
+FILEVERSION 0,3,1,0
+PRODUCTVERSION 0,3,1,0
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 FILEFLAGS 0x0L
 FILEOS VOS_NT_WINDOWS32
@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "notchi-win contributors\0"
             VALUE "FileDescription", "notchi-win desktop island\0"
-            VALUE "FileVersion", "0.3.0\0"
+            VALUE "FileVersion", "0.3.1\0"
             VALUE "InternalName", "notchi-win\0"
             VALUE "LegalCopyright", "GPL-3.0-only\0"
             VALUE "OriginalFilename", "notchi-win.exe\0"
             VALUE "ProductName", "notchi-win\0"
-            VALUE "ProductVersion", "0.3.0\0"
+            VALUE "ProductVersion", "0.3.1\0"
         END
     END
     BLOCK "VarFileInfo"

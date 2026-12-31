@@ -18,6 +18,7 @@ pub use parser::{
     AntigravityParseError, AntigravityToolCall, ParsedAntigravityEvent,
 };
 pub use transcript::{
-    validate_transcript_path, SubagentMarker, TranscriptDelta, TranscriptError, TranscriptTailer,
+    discover_antigravity_brain_dirs, parse_rfc3339_to_epoch_ms, validate_transcript_path,
+    AntigravityUsageScanner, SubagentMarker, TranscriptDelta, TranscriptError, TranscriptTailer,
     ALLOWED_GEMINI_PRODUCTS, MAX_TRANSCRIPT_LINE_BYTES,
 };

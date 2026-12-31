@@ -13,22 +13,28 @@ use crate::cache::{
     compute_cache_key, CacheConfig, CacheEntry, LyricsCacheStore, CACHE_LOOKUP_REVISION,
     CACHE_SCHEMA_VERSION,
 };
-use crate::http::{CircuitBreaker, HttpTransport, RateLimiter};
+use crate::http::{CircuitBreaker, HttpRequestOptions, HttpTransport, RateLimiter, RedirectPolicy};
 use crate::lrc::{
     insert_instrumental_breaks, parse_lrc, parse_lyricsfile_yaml, parse_plain_lyrics, parse_yrc,
     scale_timing, ParsedLyrics, INSTRUMENTAL_GAP_S,
 };
-use crate::lrclib::{pick_best_record, LrclibClient, LrclibFetch, LrclibRecord};
+use crate::lrclib::{
+    encode_query_value, pick_best_record, pick_best_record_mv_relaxed, LrclibClient, LrclibFetch,
+    LrclibRecord,
+};
 use crate::netease::fetch_netease_lyrics;
-use crate::normalize::{normalize_query, speed_scale_ratio, SpeedVariant, MIN_LINES};
-use crate::nowplaying::{is_browser, make_track_key, worth_lookup};
+use crate::normalize::{
+    fold_ascii, normalize_query, speed_scale_ratio, token_overlap, SpeedVariant, MIN_LINES,
+};
+use crate::nowplaying::{make_track_key, worth_lookup};
 use crate::ports::{LyricsClock, MediaBackend, VideoIdResolver};
 use crate::sponsorblock::{
     fetch_offtopic_segments, is_valid_video_id, shift_timestamp, should_apply_offtopic_to_lyrics,
     total_offtopic_s, SPONSORBLOCK_TIMEOUT,
 };
-use crate::timedtext::{fetch_timedtext_json3, TimedTextFetch, TIMEDTEXT_GATE_BACKOFF_S};
+use crate::timedtext::{fetch_timedtext_json3_with_kind, TimedTextFetch, TIMEDTEXT_GATE_BACKOFF_S};
 use crate::timeline::PlaybackTimeline;
+use notchi_protocol::is_browser_or_pwa_app_id;
 
 /// Runtime configuration for the synchronized lyrics engine (ADR-005).
 #[derive(Clone, Debug, PartialEq)]
@@ -91,6 +97,8 @@ pub struct LookupRequest {
     pub is_wide_art: bool,
     /// Optional dominant RGB accent color.
     pub art_color_rgb: Option<[u8; 3]>,
+    /// When `true` (manual user Retry), bypass negative cache, debounce, and breaker waits.
+    pub force_refresh: bool,
 }
 
 /// Complete resolved lyrics payload ready to load into [`PlaybackTimeline`].
@@ -240,14 +248,22 @@ impl<C: LyricsCacheStore, T: HttpTransport, K: LyricsClock, V: VideoIdResolver>
             return LookupResult::empty(track_key, req, track_offset_ds, global_offset_ds);
         }
 
-        let is_br = is_browser(&req.app_id);
-        let norm = normalize_query(&req.title, &req.artist, &req.album, req.duration_s, is_br);
+        let is_web_media = is_browser_or_pwa_app_id(&req.app_id)
+            || req.is_wide_art
+            || looks_like_youtube_media(&req.title, &req.artist);
+        let norm = normalize_query(
+            &req.title,
+            &req.artist,
+            &req.album,
+            req.duration_s,
+            is_web_media,
+        );
         let explicit_vid = req
             .video_id
             .as_deref()
             .filter(|v| is_valid_video_id(v))
             .map(str::to_owned);
-        let resolved_vid = explicit_vid.or_else(|| {
+        let mut resolved_vid = explicit_vid.or_else(|| {
             if self.config.uia_browser_url_enabled {
                 self.video_id_resolver
                     .resolve(&req.app_id, &req.title)
@@ -257,11 +273,11 @@ impl<C: LyricsCacheStore, T: HttpTransport, K: LyricsClock, V: VideoIdResolver>
                 None
             }
         });
-        let video_id_ref = resolved_vid.as_deref().unwrap_or("");
+        let cache_vid_ref = resolved_vid.as_deref().unwrap_or("");
         let kind_str = if req.is_wide_art { "video" } else { "audio" };
         let cache_key = compute_cache_key(
             kind_str,
-            video_id_ref,
+            cache_vid_ref,
             norm.speed_variant,
             &norm.artist,
             &norm.title,
@@ -270,9 +286,11 @@ impl<C: LyricsCacheStore, T: HttpTransport, K: LyricsClock, V: VideoIdResolver>
         let now_unix = self.clock.unix_s();
         let now_mono = self.clock.mono_s();
 
-        // Tier 0: Disk cache (served immediately with zero debounce delay).
+        // Tier 0: Disk cache (skip negative entries on explicit user Retry).
         if let Some(entry) = self.cache.read(&cache_key) {
-            if entry.is_fresh(now_unix, &self.config.cache) {
+            if entry.is_fresh(now_unix, &self.config.cache)
+                && !(req.force_refresh && entry.not_found)
+            {
                 self.cache.touch(&cache_key);
                 tracing::debug!(
                     source = ?entry.source,
@@ -298,8 +316,13 @@ impl<C: LyricsCacheStore, T: HttpTransport, K: LyricsClock, V: VideoIdResolver>
             return LookupResult::empty(track_key, req, track_offset_ds, global_offset_ds);
         }
 
-        // Negative-lookup / rapid-skip debounce before hitting the network.
-        if self.config.cache.negative_debounce_s > 0.0 {
+        if req.force_refresh {
+            self.lrclib_breaker.reset();
+            self.netease_breaker.reset();
+            self.sb_breaker.reset();
+            self.timedtext_breaker.reset();
+        } else if self.config.cache.negative_debounce_s > 0.0 {
+            // Negative-lookup / rapid-skip debounce before hitting the network.
             let first_seen = *self
                 .first_seen_mono
                 .entry(track_key.clone())
@@ -308,6 +331,16 @@ impl<C: LyricsCacheStore, T: HttpTransport, K: LyricsClock, V: VideoIdResolver>
                 return LookupResult::empty(track_key, req, track_offset_ds, global_offset_ds);
             }
         }
+
+        // Only discover YouTube video_id on cache miss (zero HTTP traffic on cached hits).
+        if resolved_vid.is_none()
+            && is_web_media
+            && (self.config.sponsorblock_enabled || self.config.experimental_yt_captions)
+            && self.config.lrclib_base_url_override.is_none()
+        {
+            resolved_vid = self.discover_youtube_video_id(&req.title, &req.artist);
+        }
+        let video_id_ref = resolved_vid.as_deref().unwrap_or("");
 
         // SponsorBlock k-anonymous prefix lookup (dormant unless valid 11-char video_id is known).
         let offtopic_segments =
@@ -326,7 +359,9 @@ impl<C: LyricsCacheStore, T: HttpTransport, K: LyricsClock, V: VideoIdResolver>
             .remaining_wait_s(self.clock.mono_s())
             .is_none()
         {
-            if let Some(entry) = self.try_lrclib(&client, &norm, &offtopic_segments, now_unix) {
+            if let Some(entry) =
+                self.try_lrclib(&client, &norm, &offtopic_segments, now_unix, is_web_media)
+            {
                 if !entry.plain_only {
                     self.cache.write(&cache_key, &entry);
                     return build_result_from_entry(
@@ -403,7 +438,7 @@ impl<C: LyricsCacheStore, T: HttpTransport, K: LyricsClock, V: VideoIdResolver>
             }
         }
 
-        // Tier 3: Experimental YouTube TimedText JSON3 (strictly opt-in OFF + explicit video_id!).
+        // Tier 3: Experimental YouTube TimedText JSON3 (strictly opt-in OFF + valid video_id).
         if self.config.experimental_yt_captions
             && is_valid_video_id(video_id_ref)
             && plain_fallback.is_none()
@@ -412,33 +447,41 @@ impl<C: LyricsCacheStore, T: HttpTransport, K: LyricsClock, V: VideoIdResolver>
                 .remaining_wait_s(self.clock.mono_s())
                 .is_none()
         {
-            match fetch_timedtext_json3(&self.transport, video_id_ref, "en") {
-                TimedTextFetch::Found(parsed) => {
-                    self.timedtext_breaker.record_success();
-                    return build_result_from_parsed(
-                        parsed,
-                        LyricSource::YouTubeCaptions,
-                        false,
-                        false,
-                        norm.duration_s,
-                        &[], // Captions are already MV-timed.
-                        norm.duration_s,
-                        norm.speed_variant,
-                        track_key,
-                        req,
-                        track_offset_ds,
-                        global_offset_ds,
-                    );
-                }
-                TimedTextFetch::NotFound => {
-                    self.timedtext_breaker.record_success();
-                }
-                TimedTextFetch::Gated { retry_after_s } => {
-                    let _ = self.timedtext_breaker.trip_for(
-                        self.clock.mono_s(),
-                        TIMEDTEXT_GATE_BACKOFF_S,
-                        retry_after_s,
-                    );
+            for &(lang, kind) in &[
+                ("vi", None),
+                ("en", None),
+                ("vi", Some("asr")),
+                ("en", Some("asr")),
+            ] {
+                match fetch_timedtext_json3_with_kind(&self.transport, video_id_ref, lang, kind) {
+                    TimedTextFetch::Found(parsed) => {
+                        self.timedtext_breaker.record_success();
+                        return build_result_from_parsed(
+                            parsed,
+                            LyricSource::YouTubeCaptions,
+                            false,
+                            false,
+                            norm.duration_s,
+                            &[], // Captions are already MV-timed.
+                            norm.duration_s,
+                            norm.speed_variant,
+                            track_key,
+                            req,
+                            track_offset_ds,
+                            global_offset_ds,
+                        );
+                    }
+                    TimedTextFetch::NotFound => {
+                        self.timedtext_breaker.record_success();
+                    }
+                    TimedTextFetch::Gated { retry_after_s } => {
+                        let _ = self.timedtext_breaker.trip_for(
+                            self.clock.mono_s(),
+                            TIMEDTEXT_GATE_BACKOFF_S,
+                            retry_after_s,
+                        );
+                        break;
+                    }
                 }
             }
         }
@@ -519,14 +562,42 @@ impl<C: LyricsCacheStore, T: HttpTransport, K: LyricsClock, V: VideoIdResolver>
         }
     }
 
+    fn discover_youtube_video_id(&self, title: &str, artist: &str) -> Option<String> {
+        let query = format!("{} {}", title.trim(), artist.trim());
+        let query = query.trim();
+        if query.is_empty() {
+            return None;
+        }
+        let url = format!(
+            "https://www.youtube.com/results?search_query={}&sp=EgIQAQ%253D%253D",
+            encode_query_value(query)
+        );
+        let opts = HttpRequestOptions {
+            timeout: Duration::from_secs(3),
+            max_bytes: 256 * 1024,
+            redirects: RedirectPolicy::Allowlisted { max_redirects: 2 },
+            truncate_on_max_bytes: true,
+        };
+        let resp = self
+            .transport
+            .get_text(&url, &[("Accept", "text/html")], &opts)
+            .ok()?;
+        if !(200..300).contains(&resp.status) {
+            return None;
+        }
+        extract_first_matching_yt_id(&resp.body, title)
+    }
+
     fn try_lrclib(
         &mut self,
         client: &LrclibClient,
         norm: &crate::normalize::NormalizedQuery,
         offtopic_segments: &[(f64, f64)],
         now_unix: i64,
+        is_web_media: bool,
     ) -> Option<CacheEntry> {
         let mut best_plain: Option<LrclibRecord> = None;
+        let mut fetched_lists: Vec<(String, String, Vec<LrclibRecord>)> = Vec::new();
         let has_offtopic = !offtopic_segments.is_empty();
         let sb_total = total_offtopic_s(offtopic_segments);
 
@@ -645,17 +716,24 @@ impl<C: LyricsCacheStore, T: HttpTransport, K: LyricsClock, V: VideoIdResolver>
                 )
             } else {
                 match client.search(&self.transport, artist_opt, &hyp.title) {
-                    LrclibFetch::Found(list) => match pick_best_record(
-                        &list,
-                        &hyp.artist,
-                        &hyp.title,
-                        search_duration_s,
-                        norm.speed_variant,
-                        hyp.allow_synced_only_if_duration_fits,
-                    ) {
-                        Some(best) => LrclibFetch::Found(best.clone()),
-                        None => LrclibFetch::NotFound,
-                    },
+                    LrclibFetch::Found(list) => {
+                        let picked = pick_best_record(
+                            &list,
+                            &hyp.artist,
+                            &hyp.title,
+                            search_duration_s,
+                            norm.speed_variant,
+                            hyp.allow_synced_only_if_duration_fits,
+                        )
+                        .cloned();
+                        if picked.is_none() && is_web_media {
+                            fetched_lists.push((hyp.artist.clone(), hyp.title.clone(), list));
+                        }
+                        match picked {
+                            Some(best) => LrclibFetch::Found(best),
+                            None => LrclibFetch::NotFound,
+                        }
+                    }
                     LrclibFetch::NotFound => LrclibFetch::NotFound,
                     LrclibFetch::RateLimitedOrServer(f) => LrclibFetch::RateLimitedOrServer(f),
                     LrclibFetch::Error(e) => LrclibFetch::Error(e),
@@ -704,20 +782,24 @@ impl<C: LyricsCacheStore, T: HttpTransport, K: LyricsClock, V: VideoIdResolver>
             match client.search(&self.transport, None, &norm.title) {
                 LrclibFetch::Found(list) => {
                     self.lrclib_breaker.record_success();
-                    if let Some(best) = pick_best_record(
+                    let picked = pick_best_record(
                         &list,
                         &norm.artist,
                         &norm.title,
                         search_duration_s,
                         norm.speed_variant,
                         false,
-                    ) {
+                    )
+                    .cloned();
+                    if let Some(best) = picked {
                         if best.instrumental || best.has_usable_synced() {
-                            return Some(entry_from_lrclib(best, now_unix, offtopic_segments));
+                            return Some(entry_from_lrclib(&best, now_unix, offtopic_segments));
                         }
                         if best_plain.is_none() {
-                            best_plain = Some(best.clone());
+                            best_plain = Some(best);
                         }
+                    } else if is_web_media {
+                        fetched_lists.push((norm.artist.clone(), norm.title.clone(), list));
                     }
                 }
                 LrclibFetch::NotFound => self.lrclib_breaker.record_success(),
@@ -734,8 +816,135 @@ impl<C: LyricsCacheStore, T: HttpTransport, K: LyricsClock, V: VideoIdResolver>
             }
         }
 
+        // Step 5: Official YouTube MV relaxed-duration fallback over already-fetched candidates
+        // (handles drama intro/outro skits making MV 30-210s longer than studio track).
+        if is_web_media {
+            if let Some(mv_dur) = norm.duration_s.filter(|d| *d >= 60.0) {
+                for (q_artist, q_title, list) in &fetched_lists {
+                    if let Some(best) = pick_best_record_mv_relaxed(list, q_artist, q_title, mv_dur)
+                    {
+                        if best.instrumental || best.has_usable_synced() {
+                            return Some(entry_from_lrclib(best, now_unix, offtopic_segments));
+                        }
+                        if best_plain.is_none() {
+                            best_plain = Some(best.clone());
+                        }
+                    }
+                }
+            }
+        }
+
         best_plain.map(|r| entry_from_lrclib(&r, now_unix, offtopic_segments))
     }
+}
+
+/// Heuristic detector matching YouTube/MV titles and channel names (adapted from `NotchNeik`).
+#[must_use]
+pub fn looks_like_youtube_media(title: &str, artist: &str) -> bool {
+    let t = title.to_ascii_lowercase();
+    let a = artist.to_ascii_lowercase();
+    a.contains("vevo")
+        || a.ends_with(" - topic")
+        || a.contains("youtube")
+        || a.contains("official")
+        || t.contains("official mv")
+        || t.contains("official music video")
+        || t.contains("official lyric")
+        || t.contains("official audio")
+        || t.contains("lyrics video")
+        || t.contains("lyric video")
+        || t.contains("vietsub")
+        || t.contains(" | ")
+}
+
+/// Extracts the first valid 11-char YouTube `videoId` from a bounded search HTML prefix
+/// whose nearby title shares significant token overlap with `target_title`.
+fn extract_first_matching_yt_id(html: &str, target_title: &str) -> Option<String> {
+    let q_folded = fold_ascii(target_title);
+    if q_folded.is_empty() {
+        return None;
+    }
+    let marker = r#""videoId":""#;
+    let mut offset = 0usize;
+    let mut attempts = 0usize;
+    while let Some(rel) = html[offset..].find(marker) {
+        if attempts >= 20 {
+            break;
+        }
+        attempts += 1;
+        let id_start = offset + rel + marker.len();
+        let Some(rest) = html.get(id_start..) else {
+            break;
+        };
+        if rest.len() < 12 {
+            break;
+        }
+        let cand_id = &rest[..11];
+        if rest.as_bytes()[11] == b'"' && is_valid_video_id(cand_id) {
+            let window_end = (id_start + 600).min(html.len());
+            let mut end = window_end;
+            while end > id_start && !html.is_char_boundary(end) {
+                end -= 1;
+            }
+            let snippet = &html[id_start..end];
+            if let Some(cand_title) = extract_nearby_yt_title(snippet) {
+                let c_folded = fold_ascii(&cand_title);
+                if !c_folded.is_empty()
+                    && (c_folded.contains(&q_folded)
+                        || q_folded.contains(&c_folded)
+                        || token_overlap(&q_folded, &c_folded) >= 0.35)
+                {
+                    return Some(cand_id.to_owned());
+                }
+            }
+        }
+        offset = id_start + 11;
+    }
+    None
+}
+
+fn extract_nearby_yt_title(snippet: &str) -> Option<String> {
+    for needle in [
+        r#""title":{"runs":[{"text":""#,
+        r#""title":{"simpleText":""#,
+    ] {
+        if let Some(pos) = snippet.find(needle) {
+            let start = pos + needle.len();
+            let tail = snippet.get(start..)?;
+            let mut out = String::new();
+            let mut chars = tail.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    break;
+                }
+                if ch == '\\' {
+                    if let Some(esc) = chars.next() {
+                        match esc {
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            '/' => out.push('/'),
+                            'n' => out.push(' '),
+                            'u' => {
+                                let hex: String = chars.by_ref().take(4).collect();
+                                if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                                    if let Some(decoded) = char::from_u32(code) {
+                                        out.push(decoded);
+                                    }
+                                }
+                            }
+                            _ => out.push(esc),
+                        }
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            if !out.trim().is_empty() {
+                return Some(out);
+            }
+        }
+    }
+    None
 }
 
 fn entry_from_lrclib(
@@ -1002,7 +1211,7 @@ mod tests {
                     "NetEase must stay OFF by default"
                 );
                 assert!(
-                    !url.contains("youtube.com"),
+                    !url.contains("youtube.com/api/timedtext"),
                     "TimedText must stay OFF by default"
                 );
                 Ok(HttpResponse {
@@ -1030,6 +1239,7 @@ mod tests {
             video_id: None,
             is_wide_art: true,
             art_color_rgb: None,
+            force_refresh: false,
         };
         let r1 = svc.lookup(&req);
         assert_eq!(r1.metadata.source, LyricSource::None);
@@ -1087,6 +1297,7 @@ mod tests {
             video_id: Some("dQw4w9WgXcQ".to_owned()),
             is_wide_art: true,
             art_color_rgb: Some([120, 40, 200]),
+            force_refresh: false,
         };
         let res = svc.lookup(&req);
         assert_eq!(res.metadata.source, LyricSource::LrcLib);
@@ -1149,6 +1360,7 @@ mod tests {
             video_id: None,
             is_wide_art: true,
             art_color_rgb: None,
+            force_refresh: false,
         };
         let res = svc.lookup(&req);
         assert_eq!(res.metadata.source, LyricSource::LrcLib);
@@ -1196,6 +1408,7 @@ mod tests {
             video_id: Some("dQw4w9WgXcQ".to_owned()),
             is_wide_art: true,
             art_color_rgb: None,
+            force_refresh: false,
         };
         // First call at t = 0.0 is suppressed by 1.5s rapid-skip debounce.
         let debounced = svc.lookup(&req);
@@ -1251,8 +1464,71 @@ mod tests {
             video_id: None,
             is_wide_art: true,
             art_color_rgb: None,
+            force_refresh: false,
         };
         let _ = svc.lookup(&req);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn extract_yt_id_matches_overlapping_title_and_ignores_unrelated() {
+        let html = r#"{"videoId":"aaaaaaaaaaa","title":{"runs":[{"text":"Unrelated Podcast Episode"}]}}{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Sơn Tùng M-TP | Hãy Trao Cho Anh | Official MV"}]}}"#;
+        assert_eq!(
+            extract_first_matching_yt_id(html, "Hay Trao Cho Anh").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+    }
+
+    #[test]
+    fn force_refresh_bypasses_negative_cache_and_debounce_and_mv_relaxed_matches() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let now_found = Arc::new(AtomicBool::new(false));
+        let found_flag = Arc::clone(&now_found);
+        let mock = RouterMock {
+            seen: Arc::new(Mutex::new(Vec::new())),
+            handler: Box::new(move |url| {
+                if url.contains("/api/search") && found_flag.load(Ordering::SeqCst) {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: r#"[{"id":88,"trackName":"Nơi Này Có Anh","artistName":"Sơn Tùng M-TP","duration":240,"syncedLyrics":"[00:10.00]Dòng một\n[00:13.00]Dòng hai\n[00:16.00]Dòng ba\n[00:19.00]Dòng bốn"}]"#.to_owned(),
+                        retry_after_s: None,
+                    });
+                }
+                Ok(HttpResponse {
+                    status: 404,
+                    body: String::new(),
+                    retry_after_s: None,
+                })
+            }),
+        };
+        let cfg = LyricsConfig {
+            sponsorblock_enabled: false,
+            ..Default::default()
+        };
+        let mut svc = LyricsService::new(
+            cfg,
+            InMemoryCacheStore::new(),
+            mock,
+            FakeClock::new(0.0, 1_700_000_000),
+            NoopVideoIdResolver,
+        );
+        // Official MV is 315s (+75s intro/outro drama vs 240s studio audio).
+        let req = LookupRequest {
+            app_id: "coccoc.exe".to_owned(),
+            title: "Sơn Tùng M-TP - Nơi Này Có Anh | Official MV".to_owned(),
+            artist: "Sơn Tùng M-TP Official".to_owned(),
+            album: String::new(),
+            duration_s: Some(315.0),
+            video_id: None,
+            is_wide_art: true,
+            art_color_rgb: None,
+            force_refresh: true,
+        };
+        let miss = svc.lookup(&req);
+        assert_eq!(miss.metadata.source, LyricSource::None);
+        now_found.store(true, Ordering::SeqCst);
+        let hit = svc.lookup(&req);
+        assert_eq!(hit.metadata.source, LyricSource::LrcLib);
+        assert!(hit.lines.iter().any(|l| l.text == "Dòng một"));
     }
 }

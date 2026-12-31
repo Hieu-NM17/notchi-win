@@ -15,27 +15,29 @@ pub struct SystemSqliteDb {
     #[cfg_attr(not(windows), allow(dead_code))]
     db_path: PathBuf,
     #[cfg(windows)]
-    api: Option<imp::WinSqliteApi>,
+    api: std::sync::OnceLock<Option<imp::WinSqliteApi>>,
 }
 
 impl SystemSqliteDb {
     /// Opens a handle configuration targeting `db_path`.
     ///
-    /// Lazily probes `winsqlite3.dll` on Windows; gracefully becomes unavailable if the
-    /// DLL or database file is missing.
+    /// Lazily probes `winsqlite3.dll` on Windows once `db_path` exists; gracefully becomes
+    /// unavailable if the DLL or database file is missing.
     #[must_use]
     pub fn open(db_path: PathBuf) -> Self {
-        #[cfg(windows)]
-        let api = if db_path.is_file() {
-            imp::WinSqliteApi::load()
-        } else {
-            None
-        };
         Self {
             db_path,
             #[cfg(windows)]
-            api,
+            api: std::sync::OnceLock::new(),
         }
+    }
+
+    #[cfg(windows)]
+    fn ensure_api(&self) -> Option<&imp::WinSqliteApi> {
+        if !self.db_path.is_file() {
+            return None;
+        }
+        self.api.get_or_init(imp::WinSqliteApi::load).as_ref()
     }
 
     /// Returns the configured database path.
@@ -50,7 +52,7 @@ impl OpenCodeDbSource for SystemSqliteDb {
     fn is_available(&self) -> bool {
         #[cfg(windows)]
         {
-            self.api.is_some() && self.db_path.is_file()
+            self.ensure_api().is_some()
         }
         #[cfg(not(windows))]
         {
@@ -61,12 +63,9 @@ impl OpenCodeDbSource for SystemSqliteDb {
     fn has_v2_schema(&self) -> bool {
         #[cfg(windows)]
         {
-            let Some(ref api) = self.api else {
+            let Some(api) = self.ensure_api() else {
                 return false;
             };
-            if !self.db_path.is_file() {
-                return false;
-            }
             api.has_table(&self.db_path, "session_v2")
         }
         #[cfg(not(windows))]
@@ -78,12 +77,9 @@ impl OpenCodeDbSource for SystemSqliteDb {
     fn has_v1_schema(&self) -> bool {
         #[cfg(windows)]
         {
-            let Some(ref api) = self.api else {
+            let Some(api) = self.ensure_api() else {
                 return false;
             };
-            if !self.db_path.is_file() {
-                return false;
-            }
             api.has_table(&self.db_path, "session")
         }
         #[cfg(not(windows))]
@@ -95,16 +91,15 @@ impl OpenCodeDbSource for SystemSqliteDb {
     fn read_v2_messages(&self, since_ms: u64) -> Result<Vec<RawDbMessage>, StorageError> {
         #[cfg(windows)]
         {
-            let api = self
-                .api
-                .as_ref()
-                .ok_or_else(|| StorageError::Unavailable("winsqlite3.dll not loaded".to_owned()))?;
             if !self.db_path.is_file() {
                 return Err(StorageError::Unavailable(format!(
                     "database file missing: {}",
                     self.db_path.display()
                 )));
             }
+            let api = self
+                .ensure_api()
+                .ok_or_else(|| StorageError::Unavailable("winsqlite3.dll not loaded".to_owned()))?;
             api.query_messages(&self.db_path, true, since_ms)
         }
         #[cfg(not(windows))]
@@ -119,16 +114,15 @@ impl OpenCodeDbSource for SystemSqliteDb {
     fn read_v1_messages(&self, since_ms: u64) -> Result<Vec<RawDbMessage>, StorageError> {
         #[cfg(windows)]
         {
-            let api = self
-                .api
-                .as_ref()
-                .ok_or_else(|| StorageError::Unavailable("winsqlite3.dll not loaded".to_owned()))?;
             if !self.db_path.is_file() {
                 return Err(StorageError::Unavailable(format!(
                     "database file missing: {}",
                     self.db_path.display()
                 )));
             }
+            let api = self
+                .ensure_api()
+                .ok_or_else(|| StorageError::Unavailable("winsqlite3.dll not loaded".to_owned()))?;
             api.query_messages(&self.db_path, false, since_ms)
         }
         #[cfg(not(windows))]
@@ -428,9 +422,9 @@ mod imp {
         ) -> Result<Vec<RawDbMessage>, StorageError> {
             let db = self.open_readonly(db_path)?;
             let sql = if v2 {
-                "SELECT id, session_id, type, time_created, data FROM session_message WHERE time_updated > ?1 ORDER BY time_updated ASC LIMIT 2000"
+                "SELECT id, session_id, type, time_created, data FROM session_message WHERE time_updated > ?1 ORDER BY time_updated ASC LIMIT 10000"
             } else {
-                "SELECT id, session_id, NULL, time_created, data FROM message WHERE time_updated > ?1 ORDER BY time_updated ASC LIMIT 2000"
+                "SELECT id, session_id, NULL, time_created, data FROM message WHERE time_updated > ?1 ORDER BY time_updated ASC LIMIT 10000"
             };
             let c_sql = CString::new(sql)
                 .map_err(|_| StorageError::QueryFailed("invalid SQL query".to_owned()))?;

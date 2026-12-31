@@ -110,11 +110,17 @@ pub fn compute_closed_notch_layout(state: &AppState, now_mono_s: f64) -> ClosedN
         ClosedNotchMode::IdleMinimal
     };
 
+    let toast_active = state.active_status_toast(now_mono_s).is_some();
+
     match mode {
         ClosedNotchMode::IdleMinimal => ClosedNotchLayout {
             mode,
             max_total_w_dp: max_total_w,
-            body_w_dp: 150.0_f32.min(max_body_w),
+            body_w_dp: if toast_active {
+                260.0_f32.min(max_body_w)
+            } else {
+                150.0_f32.min(max_body_w)
+            },
             height_dp: CLOSED_NOTCH_HEIGHT_DP,
             compact,
             visible_mascots: 0,
@@ -133,7 +139,11 @@ pub fn compute_closed_notch_layout(state: &AppState, now_mono_s: f64) -> ClosedN
                 (visible_mascots as f32) * 24.0 + if visible_mascots > 1 { 3.0 } else { 0.0 };
             let alert_w = if has_alert_badge { 20.0 } else { 0.0 };
             let desired = 10.0 + mascots_w + alert_w + 8.0 + 44.0 + 8.0 + ring_diameter + 10.0;
-            let body_w = desired.clamp(170.0_f32.min(max_body_w), max_body_w.min(220.0));
+            let body_w = if toast_active {
+                260.0_f32.max(desired).min(max_body_w)
+            } else {
+                desired.clamp(170.0_f32.min(max_body_w), max_body_w.min(220.0))
+            };
             ClosedNotchLayout {
                 mode,
                 max_total_w_dp: max_total_w,

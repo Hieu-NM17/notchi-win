@@ -181,7 +181,7 @@ impl VideoIdResolver for HostVideoIdResolver {
 /// Maximum retained age for usage records (`30 days`, S7).
 pub const USAGE_MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 /// Maximum retained usage records (`10_000`, S7).
-pub const USAGE_MAX_RECORDS: usize = 10_000;
+pub const USAGE_MAX_RECORDS: usize = 50_000;
 
 /// Stateful core runtime coordinating `AppState`, `LyricsService`, `PlaybackTimeline`,
 /// `TranscriptTailer`, and optional `SystemSqliteDb` usage polling.
@@ -480,6 +480,7 @@ impl DaemonRuntime {
                 video_id: snap.video_id.clone(),
                 is_wide_art: notchi_lyrics::is_wide_art(snap.art_width, snap.art_height),
                 art_color_rgb,
+                force_refresh: false,
             };
             let res = self.lyrics_service.lookup(&lookup_req);
             self.app_state.lyrics_lines = res.lines.clone();
@@ -548,6 +549,7 @@ impl DaemonRuntime {
                                 snap.art_height,
                             ),
                             art_color_rgb: None,
+                            force_refresh: true,
                         };
                         let res = self.lyrics_service.lookup(&req);
                         self.app_state.lyrics_lines = res.lines.clone();
@@ -1073,6 +1075,9 @@ pub fn run_uninstall_antigravity_hooks(
     let ag_out =
         uninstall_antigravity_hooks(&ag_paths.global_hooks_path, Some(&ag_paths.metadata_path))
             .map_err(|e| e.to_string())?;
+    if ag_paths.cli_hooks_path.is_file() {
+        let _ = uninstall_antigravity_hooks(&ag_paths.cli_hooks_path, None);
+    }
     Ok(format!("{ag_out:?}"))
 }
 
@@ -1092,24 +1097,29 @@ pub fn run_uninstall_opencode_plugin(
     Ok(format!("{oc_out:?}"))
 }
 
-/// Uninstalls both `notchi-win` Antigravity hooks and OpenCode plugin cleanly.
+/// Uninstalls both `notchi-win` Antigravity hooks and OpenCode plugin cleanly without short-circuiting.
 pub fn run_uninstall_hooks(
     home_override: Option<&Path>,
     data_dir_override: Option<&Path>,
     opencode_config_override: Option<&Path>,
     force: bool,
 ) -> Result<serde_json::Value, String> {
-    let ag = run_uninstall_antigravity_hooks(home_override, data_dir_override)?;
-    let oc = run_uninstall_opencode_plugin(
+    let ag_res = run_uninstall_antigravity_hooks(home_override, data_dir_override);
+    let oc_res = run_uninstall_opencode_plugin(
         home_override,
         data_dir_override,
         opencode_config_override,
         force,
-    )?;
-    Ok(serde_json::json!({
-        "antigravity": ag,
-        "opencode": oc,
-    }))
+    );
+    match (ag_res, oc_res) {
+        (Ok(ag), Ok(oc)) => Ok(serde_json::json!({
+            "antigravity": ag,
+            "opencode": oc,
+        })),
+        (Err(e1), Err(e2)) => Err(format!("AG: {e1}; OC: {e2}")),
+        (Err(e1), Ok(_)) => Err(format!("AG: {e1}")),
+        (Ok(_), Err(e2)) => Err(format!("OC: {e2}")),
+    }
 }
 
 fn is_managed_opencode_plugin_file(path: &Path, custom_ipc: Option<&Path>) -> bool {
@@ -1238,6 +1248,7 @@ pub fn query_integration_status(
         opencode_detected_version: oc_ver,
         stale_antigravity_cli_warning: stale_cli,
         last_test_hook_result,
+        ..IntegrationStatus::default()
     }
 }
 

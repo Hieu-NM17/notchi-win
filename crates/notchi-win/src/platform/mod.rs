@@ -16,11 +16,14 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use notchi_agents::{collect_usage_from_db, resolve_opencode_storage_paths};
+use notchi_agents::{
+    collect_usage_from_db, resolve_opencode_storage_paths, scan_legacy_storage_dir,
+    AntigravityUsageScanner,
+};
 use notchi_lyrics::{
     DiskCacheStore, LookupRequest, LookupResult, LyricsService, SystemClock, Timeline,
 };
-use notchi_protocol::{HitOutcome, MediaCommand, NotchiState, UsageRecord};
+use notchi_protocol::{AgentProvider, HitOutcome, MediaCommand, NotchiState, UsageRecord};
 use notchi_ui::{
     build_scene_with_actions, DesignStyle, HostEffect, IntegrationStatus, OpenCodeModeOverride,
     SettingToggle, UiAction,
@@ -78,8 +81,8 @@ struct LyricsOutcome {
 }
 
 /// Dedicated single-slot latest-wins background lyrics lookup worker with generation-ID
-/// cancel-stale (S3). Rapid track skips always overwrite the pending slot so the latest track
-/// is never dropped or left stuck on `lyrics_loading = true`.
+/// cancel-stale (S3). Coalesces rapid skips for `350 ms` here so `svc.lookup` always runs
+/// with `negative_debounce_s = 0.0` (never silently aborting single-shot lookups!).
 struct LyricsWorker {
     mailbox: Arc<(Mutex<Option<LyricsJob>>, Condvar)>,
     latest_gen: Arc<AtomicU64>,
@@ -112,8 +115,10 @@ impl LyricsWorker {
                     lyrics_cache_dir(&data_dir),
                     notchi_lyrics::CacheConfig::default(),
                 );
+                let mut init_cfg = initial_cfg;
+                init_cfg.cache.negative_debounce_s = 0.0;
                 let mut svc = LyricsService::new(
-                    initial_cfg,
+                    init_cfg,
                     cache_store,
                     transport,
                     SystemClock::new(),
@@ -136,12 +141,42 @@ impl LyricsWorker {
                         }
                         slot.take()
                     };
-                    let Some(job) = job else {
+                    let Some(mut job) = job else {
                         continue;
                     };
+                    // Coalesce rapid track skips for 350 ms on automatic track changes.
+                    if !job.req.force_refresh {
+                        let deadline = Instant::now() + Duration::from_millis(350);
+                        let mut superseded = false;
+                        if let Ok(mut slot) = lock.lock() {
+                            while !stop_bg.load(Ordering::Acquire) {
+                                if slot.is_some() {
+                                    superseded = true;
+                                    break;
+                                }
+                                let rem = deadline.saturating_duration_since(Instant::now());
+                                if rem.is_zero() {
+                                    break;
+                                }
+                                match cvar.wait_timeout(slot, rem) {
+                                    Ok((next, _)) => slot = next,
+                                    Err(_) => return,
+                                }
+                            }
+                        }
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if superseded {
+                            continue;
+                        }
+                    }
                     if job.generation != latest_bg.load(Ordering::Acquire) {
                         continue;
                     }
+                    // Debouncing is performed by the worker coalesce loop above; disabling
+                    // `negative_debounce_s` prevents `LyricsService::lookup` from aborting at t=0.
+                    job.cfg.cache.negative_debounce_s = 0.0;
                     svc.set_config(job.cfg);
                     let result = svc.lookup(&job.req);
                     if stop_bg.load(Ordering::Acquire) {
@@ -214,8 +249,9 @@ enum HostJob {
 
 struct HostJobOutcome {
     status: IntegrationStatus,
-    #[allow(dead_code)]
-    summary: Option<String>,
+    toast_ok: bool,
+    toast_message: Option<String>,
+    uninstalled_providers: Vec<AgentProvider>,
 }
 
 /// Dedicated background worker for hook install/uninstall/test subprocesses and health checks (S4, S6, S12).
@@ -241,11 +277,17 @@ impl HostActionWorker {
             .name("notchi-host-ops".to_owned())
             .spawn(move || {
                 let mut last_test: Option<String> = None;
+                let mut ag_feedback: Option<(bool, String)> = None;
+                let mut oc_feedback: Option<(bool, String)> = None;
+
                 while let Ok(job) = rx.recv() {
                     if stop_bg.load(Ordering::Acquire) {
                         break;
                     }
-                    let mut summary: Option<String> = None;
+                    let mut toast_ok = true;
+                    let mut toast_message: Option<String> = None;
+                    let mut uninstalled_providers: Vec<AgentProvider> = Vec::new();
+
                     match job {
                         HostJob::RefreshIntegrations { last_test_result } => {
                             if last_test_result.is_some() {
@@ -253,8 +295,11 @@ impl HostActionWorker {
                             }
                         }
                         HostJob::InstallAllHooks { mode } => {
+                            last_test = None;
                             if let Some(hook_exe) = resolve_or_extract_hook_exe(&data_dir) {
-                                if let Err(err) = run_install_hooks_with_ipc(
+                                // GUI Install/Repair passes `force = true` for `notchi-win.js` so
+                                // older/portable installs always repair cleanly.
+                                match run_install_hooks_with_ipc(
                                     &hook_exe,
                                     None,
                                     Some(&data_dir),
@@ -263,19 +308,38 @@ impl HostActionWorker {
                                     notchi_agents::HookPlatform::Windows,
                                     false,
                                     false,
-                                    false,
+                                    true,
                                     custom_ipc.as_deref(),
                                 ) {
-                                    tracing::warn!(%err, "InstallAllHooks failed");
-                                    summary = Some(format!("Install error: {err}"));
+                                    Ok(_) => {
+                                        ag_feedback =
+                                            Some((true, "Installed / repaired".to_owned()));
+                                        oc_feedback =
+                                            Some((true, "Installed / repaired".to_owned()));
+                                        toast_message =
+                                            Some("Hooks & plugin installed / repaired".to_owned());
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(%err, "InstallAllHooks failed");
+                                        toast_ok = false;
+                                        let msg = format!("Install error: {err}");
+                                        ag_feedback = Some((false, msg.clone()));
+                                        oc_feedback = Some((false, msg.clone()));
+                                        toast_message = Some(msg);
+                                    }
                                 }
                             } else {
-                                summary = Some("Hook executable missing".to_owned());
+                                toast_ok = false;
+                                let msg = "Hook executable missing".to_owned();
+                                ag_feedback = Some((false, msg.clone()));
+                                oc_feedback = Some((false, msg.clone()));
+                                toast_message = Some(msg);
                             }
                         }
                         HostJob::InstallAntigravityHooks { mode } => {
+                            last_test = None;
                             if let Some(hook_exe) = resolve_or_extract_hook_exe(&data_dir) {
-                                if let Err(err) = run_install_hooks_with_ipc(
+                                match run_install_hooks_with_ipc(
                                     &hook_exe,
                                     None,
                                     Some(&data_dir),
@@ -287,39 +351,85 @@ impl HostActionWorker {
                                     false,
                                     custom_ipc.as_deref(),
                                 ) {
-                                    tracing::warn!(%err, "InstallAntigravityHooks failed");
-                                    summary = Some(format!("AG install error: {err}"));
+                                    Ok(_) => {
+                                        ag_feedback =
+                                            Some((true, "Antigravity hooks installed".to_owned()));
+                                        toast_message = Some(
+                                            "Antigravity hooks installed / repaired".to_owned(),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(%err, "InstallAntigravityHooks failed");
+                                        toast_ok = false;
+                                        let msg = format!("AG install error: {err}");
+                                        ag_feedback = Some((false, msg.clone()));
+                                        toast_message = Some(msg);
+                                    }
                                 }
                             } else {
-                                summary = Some("Hook executable missing".to_owned());
+                                toast_ok = false;
+                                let msg = "Hook executable missing".to_owned();
+                                ag_feedback = Some((false, msg.clone()));
+                                toast_message = Some(msg);
                             }
                         }
                         HostJob::UninstallAntigravityHooks => {
-                            if let Err(err) = run_uninstall_antigravity_hooks(None, Some(&data_dir))
-                            {
-                                tracing::warn!(%err, "UninstallAntigravityHooks failed");
-                                summary = Some(format!("AG uninstall error: {err}"));
+                            last_test = None;
+                            match run_uninstall_antigravity_hooks(None, Some(&data_dir)) {
+                                Ok(_) => {
+                                    uninstalled_providers.push(AgentProvider::Antigravity);
+                                    ag_feedback = Some((true, "Uninstalled".to_owned()));
+                                    toast_message =
+                                        Some("Antigravity hooks uninstalled".to_owned());
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%err, "UninstallAntigravityHooks failed");
+                                    toast_ok = false;
+                                    let msg = format!("AG uninstall error: {err}");
+                                    ag_feedback = Some((false, msg.clone()));
+                                    toast_message = Some(msg);
+                                }
                             }
                         }
                         HostJob::UninstallOpenCodePlugin => {
-                            if let Err(err) =
-                                run_uninstall_opencode_plugin(None, Some(&data_dir), None, false)
-                            {
-                                tracing::warn!(%err, "UninstallOpenCodePlugin failed");
-                                summary = Some(format!("OC uninstall error: {err}"));
+                            match run_uninstall_opencode_plugin(None, Some(&data_dir), None, true) {
+                                Ok(_) => {
+                                    uninstalled_providers.push(AgentProvider::OpenCode);
+                                    oc_feedback = Some((true, "Uninstalled".to_owned()));
+                                    toast_message = Some("OpenCode plugin uninstalled".to_owned());
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%err, "UninstallOpenCodePlugin failed");
+                                    toast_ok = false;
+                                    let msg = format!("OC uninstall error: {err}");
+                                    oc_feedback = Some((false, msg.clone()));
+                                    toast_message = Some(msg);
+                                }
                             }
                         }
                         HostJob::UninstallAllHooks => {
-                            if let Err(err) =
-                                run_uninstall_hooks(None, Some(&data_dir), None, false)
-                            {
-                                tracing::warn!(%err, "UninstallAllHooks failed");
-                                summary = Some(format!("Uninstall error: {err}"));
+                            last_test = None;
+                            match run_uninstall_hooks(None, Some(&data_dir), None, true) {
+                                Ok(_) => {
+                                    uninstalled_providers.push(AgentProvider::Antigravity);
+                                    uninstalled_providers.push(AgentProvider::OpenCode);
+                                    ag_feedback = Some((true, "Uninstalled".to_owned()));
+                                    oc_feedback = Some((true, "Uninstalled".to_owned()));
+                                    toast_message = Some("Hooks & plugin uninstalled".to_owned());
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%err, "UninstallAllHooks failed");
+                                    toast_ok = false;
+                                    let msg = format!("Uninstall error: {err}");
+                                    ag_feedback = Some((false, msg.clone()));
+                                    oc_feedback = Some((false, msg.clone()));
+                                    toast_message = Some(msg);
+                                }
                             }
                         }
                         HostJob::InstallOpenCodePlugin { mode } => {
                             if let Some(hook_exe) = resolve_or_extract_hook_exe(&data_dir) {
-                                if let Err(err) = run_install_hooks_with_ipc(
+                                match run_install_hooks_with_ipc(
                                     &hook_exe,
                                     None,
                                     Some(&data_dir),
@@ -328,14 +438,28 @@ impl HostActionWorker {
                                     notchi_agents::HookPlatform::Windows,
                                     true,
                                     false,
-                                    false,
+                                    true,
                                     custom_ipc.as_deref(),
                                 ) {
-                                    tracing::warn!(%err, "InstallOpenCodePlugin failed");
-                                    summary = Some(format!("OC install error: {err}"));
+                                    Ok(_) => {
+                                        oc_feedback =
+                                            Some((true, "OpenCode plugin installed".to_owned()));
+                                        toast_message =
+                                            Some("OpenCode plugin installed / repaired".to_owned());
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(%err, "InstallOpenCodePlugin failed");
+                                        toast_ok = false;
+                                        let msg = format!("OC install error: {err}");
+                                        oc_feedback = Some((false, msg.clone()));
+                                        toast_message = Some(msg);
+                                    }
                                 }
                             } else {
-                                summary = Some("Hook executable missing".to_owned());
+                                toast_ok = false;
+                                let msg = "Hook executable missing".to_owned();
+                                oc_feedback = Some((false, msg.clone()));
+                                toast_message = Some(msg);
                             }
                         }
                         HostJob::TestHook => {
@@ -355,32 +479,47 @@ impl HostActionWorker {
                                         } else {
                                             format!("Fail ({ms:.1} ms)")
                                         };
+                                        toast_ok = ok;
                                         last_test = Some(msg.clone());
-                                        summary = Some(msg);
+                                        ag_feedback = Some((ok, msg.clone()));
+                                        toast_message = Some(format!("Hook test: {msg}"));
                                     }
                                     Err(err) => {
                                         let msg = format!("Fail: {err}");
+                                        toast_ok = false;
                                         last_test = Some(msg.clone());
-                                        summary = Some(msg);
+                                        ag_feedback = Some((false, msg.clone()));
+                                        toast_message = Some(format!("Hook test {msg}"));
                                     }
                                 }
                             } else {
                                 let msg = "Fail: hook executable missing".to_owned();
+                                toast_ok = false;
                                 last_test = Some(msg.clone());
-                                summary = Some(msg);
+                                ag_feedback = Some((false, msg.clone()));
+                                toast_message = Some(format!("Hook test {msg}"));
                             }
                         }
                     }
 
-                    let status = query_integration_status(
+                    let mut status = query_integration_status(
                         None,
                         Some(&data_dir),
                         None,
                         custom_ipc.as_deref(),
                         last_test.clone(),
                     );
+                    status.antigravity_busy = None;
+                    status.opencode_busy = None;
+                    status.antigravity_feedback = ag_feedback.clone();
+                    status.opencode_feedback = oc_feedback.clone();
                     if result_tx
-                        .try_send(HostJobOutcome { status, summary })
+                        .try_send(HostJobOutcome {
+                            status,
+                            toast_ok,
+                            toast_message,
+                            uninstalled_providers,
+                        })
                         .is_ok()
                     {
                         wake();
@@ -411,17 +550,26 @@ impl Drop for HostActionWorker {
     }
 }
 
-/// Dedicated background OpenCode SQLite usage poller keeping `busy_timeout` off the UI thread (S12).
-struct DbPollWorker {
+struct UsagePollBatch {
+    pricing_cache_json: Option<String>,
+    records: Vec<UsageRecord>,
+}
+
+/// Dedicated background historical + live usage poller scanning:
+/// - `token-monitor`'s `pricing-cache.json` (if installed)
+/// - Antigravity `transcript.jsonl` history (`~/.gemini/*/brain/**`)
+/// - OpenCode SQLite `opencode.db` and legacy JSON `storage/` directories.
+struct UsagePollWorker {
     active_sessions: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
-impl DbPollWorker {
+impl UsagePollWorker {
     fn spawn(
-        db_path: PathBuf,
-        result_tx: mpsc::SyncSender<Vec<UsageRecord>>,
+        db_path: Option<PathBuf>,
+        legacy_storage_dir: Option<PathBuf>,
+        result_tx: mpsc::SyncSender<UsagePollBatch>,
         wake: WakeCb,
     ) -> std::io::Result<Self> {
         let active_sessions = Arc::new(AtomicBool::new(false));
@@ -430,27 +578,101 @@ impl DbPollWorker {
         let stop_bg = Arc::clone(&stop);
 
         let handle = thread::Builder::new()
-            .name("notchi-db-poll".to_owned())
+            .name("notchi-usage-poll".to_owned())
             .spawn(move || {
-                let db = SystemSqliteDb::open(db_path);
-                let mut last_seen_ms: u64 = 0;
+                const HISTORY_WINDOW_MS: u64 = 32 * 24 * 60 * 60 * 1_000;
+                let db = db_path.map(SystemSqliteDb::open);
+                let mut ag_scanner = AntigravityUsageScanner::new();
+                let mut oc_last_seen_ms: u64 = 0;
+                let mut legacy_scanned_mtime: Option<std::time::SystemTime> = None;
+                let mut pricing_mtime: Option<std::time::SystemTime> = None;
+
+                let home_dir = std::env::var_os("USERPROFILE")
+                    .or_else(|| std::env::var_os("HOME"))
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from);
+                let pricing_path = home_dir.as_ref().map(|h| {
+                    h.join(".gemini")
+                        .join("antigravity")
+                        .join("sidecar_data")
+                        .join("token-monitor")
+                        .join("panel")
+                        .join("pricing-cache.json")
+                });
+
                 while !stop_bg.load(Ordering::Acquire) {
-                    if let Ok(records) = collect_usage_from_db(&db, last_seen_ms) {
-                        if !records.is_empty() {
-                            for r in &records {
-                                if r.ts_ms > last_seen_ms {
-                                    last_seen_ms = r.ts_ms;
+                    let now_ms = current_epoch_ms();
+                    let min_ts_ms = now_ms.saturating_sub(HISTORY_WINDOW_MS);
+                    let mut batch_records: Vec<UsageRecord> = Vec::new();
+                    let mut pricing_cache_json: Option<String> = None;
+
+                    // 1. Optional token-monitor pricing-cache.json
+                    if let Some(ref p_path) = pricing_path {
+                        if let Ok(meta) = std::fs::metadata(p_path) {
+                            let mod_t = meta.modified().ok();
+                            if meta.is_file()
+                                && meta.len() <= 2 * 1024 * 1024
+                                && mod_t != pricing_mtime
+                            {
+                                if let Ok(raw) = std::fs::read_to_string(p_path) {
+                                    pricing_cache_json = Some(raw);
+                                    pricing_mtime = mod_t;
                                 }
-                            }
-                            if result_tx.try_send(records).is_ok() {
-                                wake();
                             }
                         }
                     }
+
+                    // 2. Antigravity historical + live transcript.jsonl usage (token-monitor format)
+                    let ag_recs = ag_scanner.scan_default_dirs(min_ts_ms);
+                    batch_records.extend(ag_recs);
+
+                    // 3. OpenCode SQLite opencode.db
+                    if let Some(ref sqlite) = db {
+                        let query_since = oc_last_seen_ms.max(min_ts_ms);
+                        if let Ok(oc_recs) = collect_usage_from_db(sqlite, query_since) {
+                            for r in &oc_recs {
+                                if r.ts_ms > oc_last_seen_ms {
+                                    oc_last_seen_ms = r.ts_ms;
+                                }
+                            }
+                            batch_records.extend(oc_recs);
+                        }
+                    }
+
+                    // 4. OpenCode legacy JSON storage directory fallback (scanned on startup or mtime change)
+                    if let Some(ref legacy_dir) = legacy_storage_dir {
+                        if legacy_dir.is_dir() {
+                            let dir_mtime = std::fs::metadata(legacy_dir)
+                                .and_then(|m| m.modified())
+                                .ok();
+                            if legacy_scanned_mtime.is_none() || dir_mtime != legacy_scanned_mtime {
+                                if let Ok(leg_recs) = scan_legacy_storage_dir(legacy_dir) {
+                                    for r in leg_recs {
+                                        if r.ts_ms == 0 || r.ts_ms >= min_ts_ms {
+                                            batch_records.push(r);
+                                        }
+                                    }
+                                    legacy_scanned_mtime = dir_mtime;
+                                }
+                            }
+                        }
+                    }
+
+                    if (pricing_cache_json.is_some() || !batch_records.is_empty())
+                        && result_tx
+                            .try_send(UsagePollBatch {
+                                pricing_cache_json,
+                                records: batch_records,
+                            })
+                            .is_ok()
+                    {
+                        wake();
+                    }
+
                     let interval = if active_bg.load(Ordering::Relaxed) {
                         Duration::from_secs(5)
                     } else {
-                        Duration::from_secs(30)
+                        Duration::from_secs(20)
                     };
                     let deadline = Instant::now() + interval;
                     while !stop_bg.load(Ordering::Acquire) && Instant::now() < deadline {
@@ -487,7 +709,7 @@ impl DbPollWorker {
     }
 }
 
-impl Drop for DbPollWorker {
+impl Drop for UsagePollWorker {
     fn drop(&mut self) {
         self.shutdown();
     }
@@ -562,10 +784,10 @@ pub fn run_gui(data_dir: PathBuf, mut config: AppConfig, portable: bool) -> Resu
     )
     .ok();
 
-    let (db_tx, db_rx) = mpsc::sync_channel::<Vec<UsageRecord>>(8);
-    let db_worker = resolve_opencode_storage_paths()
-        .0
-        .and_then(|p| DbPollWorker::spawn(p, db_tx, Arc::clone(&wake_cb)).ok());
+    let (usage_tx, usage_rx) = mpsc::sync_channel::<UsagePollBatch>(8);
+    let (oc_db_path, oc_legacy_dir) = resolve_opencode_storage_paths();
+    let usage_worker =
+        UsagePollWorker::spawn(oc_db_path, oc_legacy_dir, usage_tx, Arc::clone(&wake_cb)).ok();
 
     // Strictly disable loopback HTTP IPC when both integrations are disabled (ADR-002).
     let (ipc_tx, ipc_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
@@ -613,6 +835,8 @@ pub fn run_gui(data_dir: PathBuf, mut config: AppConfig, portable: bool) -> Resu
     let mut last_hit_frame: Option<notchi_protocol::HitTestFrame> = None;
     let mut last_was_software = false;
     let mut last_lyrics_track_key: Option<String> = None;
+    let mut last_lyrics_had_duration = false;
+    let mut last_lyrics_was_wide = false;
     let mut dirty = true;
 
     let mut msg = MSG::default();
@@ -640,10 +864,16 @@ pub fn run_gui(data_dir: PathBuf, mut config: AppConfig, portable: bool) -> Resu
             dirty = true;
         }
 
-        // 2. Drain background OpenCode SQLite usage records (S12).
-        while let Ok(records) = db_rx.try_recv() {
+        // 2. Drain background historical + live usage batches (Antigravity transcript + OpenCode DB/legacy + pricing).
+        while let Ok(batch) = usage_rx.try_recv() {
+            if let Some(raw_pricing) = batch.pricing_cache_json {
+                let _ = runtime
+                    .app_state
+                    .pricing
+                    .merge_token_monitor_cache_json(&raw_pricing);
+            }
             let now_ms = current_epoch_ms();
-            for rec in records {
+            for rec in batch.records {
                 runtime.push_usage_record(rec, now_ms);
             }
             dirty = true;
@@ -652,10 +882,23 @@ pub fn run_gui(data_dir: PathBuf, mut config: AppConfig, portable: bool) -> Resu
         // 3. Drain background hook/integration status outcomes (S6).
         while let Ok(outcome) = host_rx.try_recv() {
             runtime.app_state.integrations = outcome.status;
+            for provider in outcome.uninstalled_providers {
+                runtime.app_state.purge_provider_sessions(provider);
+            }
+            if let Some(msg) = outcome.toast_message {
+                runtime.app_state.set_status_toast(
+                    outcome.toast_ok,
+                    false,
+                    msg,
+                    runtime.now_mono_s(),
+                    4.0,
+                );
+            }
             dirty = true;
         }
 
-        // 4. Drain SMTC media updates & enqueue background lyrics lookups on track change (S3).
+        // 4. Drain SMTC media updates & enqueue background lyrics lookups on track change
+        // or when YouTube populates duration/16:9 thumbnail shortly after track transition (S3).
         while let Ok(update) = smtc_rx.try_recv() {
             let now_mono = runtime.now_mono_s();
             let art_rgb = update.artwork.as_ref().map(|a| a.dominant_rgb);
@@ -666,10 +909,20 @@ pub fn run_gui(data_dir: PathBuf, mut config: AppConfig, portable: bool) -> Resu
                 Some(snap) => {
                     let track_changed =
                         last_lyrics_track_key.as_deref() != Some(snap.track_key.as_str());
-                    if track_changed {
+                    let wide_now = notchi_lyrics::is_wide_art(snap.art_width, snap.art_height);
+                    let late_enrich = !track_changed
+                        && runtime.app_state.lyrics_lines.is_empty()
+                        && !runtime.app_state.lyrics_loading
+                        && ((!last_lyrics_had_duration && snap.duration_s >= 30.0)
+                            || (!last_lyrics_was_wide && wide_now));
+                    if track_changed || late_enrich {
                         last_lyrics_track_key = Some(snap.track_key.clone());
-                        runtime.app_state.lyrics_lines.clear();
-                        runtime.timeline.clear();
+                        last_lyrics_had_duration = snap.duration_s >= 30.0;
+                        last_lyrics_was_wide = wide_now;
+                        if track_changed {
+                            runtime.app_state.lyrics_lines.clear();
+                            runtime.timeline.clear();
+                        }
                         if !snap.title.trim().is_empty() {
                             if let Some(ref lw) = lyrics_worker {
                                 runtime.app_state.lyrics_loading = true;
@@ -683,11 +936,9 @@ pub fn run_gui(data_dir: PathBuf, mut config: AppConfig, portable: bool) -> Resu
                                         duration_s: (snap.duration_s > 0.0)
                                             .then_some(snap.duration_s),
                                         video_id: snap.video_id.clone(),
-                                        is_wide_art: notchi_lyrics::is_wide_art(
-                                            snap.art_width,
-                                            snap.art_height,
-                                        ),
+                                        is_wide_art: wide_now,
                                         art_color_rgb: art_rgb,
+                                        force_refresh: false,
                                     },
                                     runtime.current_lyrics_config(),
                                 );
@@ -714,6 +965,8 @@ pub fn run_gui(data_dir: PathBuf, mut config: AppConfig, portable: bool) -> Resu
                 }
                 None => {
                     last_lyrics_track_key = None;
+                    last_lyrics_had_duration = false;
+                    last_lyrics_was_wide = false;
                     runtime.app_state.lyrics_lines.clear();
                     runtime.app_state.lyrics_loading = false;
                     runtime.timeline.clear();
@@ -879,6 +1132,20 @@ pub fn run_gui(data_dir: PathBuf, mut config: AppConfig, portable: bool) -> Resu
                             }
                             TrayCommand::InstallHooks => {
                                 if let Some(ref worker) = host_worker {
+                                    let now_mono = runtime.now_mono_s();
+                                    runtime.app_state.integrations.antigravity_busy =
+                                        Some("Installing / repairing hooks…".to_owned());
+                                    runtime.app_state.integrations.opencode_busy =
+                                        Some("Installing / repairing plugin…".to_owned());
+                                    runtime.app_state.integrations.last_test_hook_result = None;
+                                    runtime.app_state.set_status_toast(
+                                        true,
+                                        true,
+                                        "Installing hooks & plugin…",
+                                        now_mono,
+                                        15.0,
+                                    );
+                                    dirty = true;
                                     worker.send(HostJob::InstallAllHooks {
                                         mode: runtime.app_state.settings.opencode_mode,
                                     });
@@ -886,11 +1153,42 @@ pub fn run_gui(data_dir: PathBuf, mut config: AppConfig, portable: bool) -> Resu
                             }
                             TrayCommand::UninstallHooks => {
                                 if let Some(ref worker) = host_worker {
+                                    let now_mono = runtime.now_mono_s();
+                                    runtime.app_state.integrations.antigravity_busy =
+                                        Some("Uninstalling hooks…".to_owned());
+                                    runtime.app_state.integrations.opencode_busy =
+                                        Some("Uninstalling plugin…".to_owned());
+                                    runtime.app_state.integrations.last_test_hook_result = None;
+                                    runtime
+                                        .app_state
+                                        .purge_provider_sessions(AgentProvider::Antigravity);
+                                    runtime
+                                        .app_state
+                                        .purge_provider_sessions(AgentProvider::OpenCode);
+                                    runtime.app_state.set_status_toast(
+                                        true,
+                                        true,
+                                        "Uninstalling hooks & plugin…",
+                                        now_mono,
+                                        15.0,
+                                    );
+                                    dirty = true;
                                     worker.send(HostJob::UninstallAllHooks);
                                 }
                             }
                             TrayCommand::TestHook => {
                                 if let Some(ref worker) = host_worker {
+                                    let now_mono = runtime.now_mono_s();
+                                    runtime.app_state.integrations.antigravity_busy =
+                                        Some("Testing hook…".to_owned());
+                                    runtime.app_state.set_status_toast(
+                                        true,
+                                        true,
+                                        "Running hook self-test…",
+                                        now_mono,
+                                        15.0,
+                                    );
+                                    dirty = true;
                                     worker.send(HostJob::TestHook);
                                 }
                             }
@@ -936,8 +1234,8 @@ pub fn run_gui(data_dir: PathBuf, mut config: AppConfig, portable: bool) -> Resu
             }
         }
 
-        if let Some(ref dbw) = db_worker {
-            dbw.set_active(!runtime.app_state.sm.sessions.is_empty());
+        if let Some(ref uw) = usage_worker {
+            uw.set_active(!runtime.app_state.sm.sessions.is_empty());
         }
 
         // 7. Advance runtime clock/springs/timeline and render when needed.
@@ -1001,7 +1299,7 @@ pub fn run_gui(data_dir: PathBuf, mut config: AppConfig, portable: bool) -> Resu
     if let Some(ref mut srv) = ipc_server {
         srv.shutdown();
     }
-    let _ = (smtc, lyrics_worker, host_worker, db_worker);
+    let _ = (smtc, lyrics_worker, host_worker, usage_worker);
     let _ = NotchiState::Idle;
     Ok(())
 }
@@ -1101,7 +1399,8 @@ fn dispatch_win32_effects(
                                 snap.art_width,
                                 snap.art_height,
                             ),
-                            art_color_rgb: None,
+                            art_color_rgb: runtime.app_state.active_lyric.metadata.art_color_rgb,
+                            force_refresh: true,
                         },
                         runtime.current_lyrics_config(),
                     );

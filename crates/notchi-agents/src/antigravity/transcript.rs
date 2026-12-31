@@ -565,3 +565,421 @@ fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
     }
     bytes
 }
+
+/// Parses an RFC-3339 UTC or offset timestamp string into Unix epoch milliseconds.
+/// Uses Howard Hinnant's civil-from-days formula (pure Rust, zero external crates).
+#[must_use]
+pub fn parse_rfc3339_to_epoch_ms(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let min: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let mut rest = &s[19..];
+    let mut frac_ms: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        let digits = &after_dot[..digits_len];
+        let mut mul = 100i64;
+        for ch in digits.bytes().take(3) {
+            frac_ms += i64::from(ch - b'0') * mul;
+            mul /= 10;
+        }
+        rest = &after_dot[digits_len..];
+    }
+    let offset_s: i64 = if rest.eq_ignore_ascii_case("z") || rest.is_empty() {
+        0
+    } else if (rest.starts_with('+') || rest.starts_with('-'))
+        && rest.len() >= 6
+        && rest.as_bytes()[3] == b':'
+    {
+        let sign = if rest.starts_with('+') { 1i64 } else { -1i64 };
+        let oh: i64 = rest.get(1..3)?.parse().ok()?;
+        let om: i64 = rest.get(4..6)?.parse().ok()?;
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        sign * (oh * 3600 + om * 60)
+    } else {
+        return None;
+    };
+
+    // Days since 1970-01-01 (Howard Hinnant's civil-to-days algorithm).
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    let total_s = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + min * 60 + sec)?
+        .checked_sub(offset_s)?;
+    if total_s < 0 {
+        return None;
+    }
+    u64::try_from(total_s.checked_mul(1_000)?.checked_add(frac_ms)?).ok()
+}
+
+/// Discovers candidate Antigravity `brain/` directories from `<home>/.gemini/*` and
+/// optional `ANTIGRAVITY_APP_DATA_DIR`.
+#[must_use]
+pub fn discover_antigravity_brain_dirs(
+    home_dir: &Path,
+    env_app_data: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(app_data) = env_app_data {
+        let brain = app_data.join("brain");
+        if brain.is_dir() {
+            roots.push(brain);
+        }
+    }
+    let gemini = home_dir.join(".gemini");
+    for product in ALLOWED_GEMINI_PRODUCTS {
+        let brain = gemini.join(product).join("brain");
+        if brain.is_dir() && !roots.contains(&brain) {
+            roots.push(brain);
+        }
+    }
+    roots
+}
+
+#[derive(Debug, Default)]
+struct UsageFileCursor {
+    mtime_ms: u64,
+    file_len: u64,
+    byte_offset: u64,
+    step_counter: u64,
+}
+
+/// Historical + incremental Antigravity `transcript.jsonl` token-usage scanner
+/// compatible with `Hieu-NM17/token-monitor` (`PLANNER_RESPONSE` entries).
+#[derive(Debug, Default)]
+pub struct AntigravityUsageScanner {
+    cursors: HashMap<PathBuf, UsageFileCursor>,
+}
+
+impl AntigravityUsageScanner {
+    /// Creates an empty incremental scanner.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Scans the given `brain/` root directories up to depth `5` for `transcript.jsonl`
+    /// files, returning only newly appended `PLANNER_RESPONSE` [`notchi_protocol::UsageRecord`]s
+    /// with `ts_ms >= min_ts_ms` (or `ts_ms == 0`).
+    pub fn scan_brain_dirs(
+        &mut self,
+        brain_dirs: &[PathBuf],
+        min_ts_ms: u64,
+    ) -> Vec<notchi_protocol::UsageRecord> {
+        const MAX_FILES: usize = 2_048;
+        const MAX_DEPTH: usize = 5;
+        let mut files = Vec::new();
+        for root in brain_dirs {
+            if files.len() >= MAX_FILES {
+                break;
+            }
+            if has_symlink_or_reparse_component(root) {
+                continue;
+            }
+            collect_transcript_files(root, 0, MAX_DEPTH, MAX_FILES, &mut files);
+        }
+        let mut out = Vec::new();
+        for path in files {
+            if let Some(recs) = self.scan_single_file(&path, min_ts_ms) {
+                out.extend(recs);
+            }
+        }
+        out
+    }
+
+    /// Convenience wrapper discovering `<home>/.gemini/*/brain` and `ANTIGRAVITY_APP_DATA_DIR`.
+    pub fn scan_default_dirs(&mut self, min_ts_ms: u64) -> Vec<notchi_protocol::UsageRecord> {
+        let Some(home) = resolve_home_dir() else {
+            return Vec::new();
+        };
+        let env_app_data = std::env::var_os("ANTIGRAVITY_APP_DATA_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let roots = discover_antigravity_brain_dirs(&home, env_app_data.as_deref());
+        self.scan_brain_dirs(&roots, min_ts_ms)
+    }
+
+    fn scan_single_file(
+        &mut self,
+        path: &Path,
+        min_ts_ms: u64,
+    ) -> Option<Vec<notchi_protocol::UsageRecord>> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || has_symlink_or_reparse_component(path) {
+            return None;
+        }
+        let file_len = meta.len();
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+
+        let cursor = self.cursors.entry(path.to_path_buf()).or_default();
+        if cursor.mtime_ms == mtime_ms && cursor.file_len == file_len {
+            return None;
+        }
+        if file_len < cursor.byte_offset {
+            cursor.byte_offset = 0;
+            cursor.step_counter = 0;
+        }
+        let mut file = open_readonly_shared(path).ok()?;
+        file.seek(SeekFrom::Start(cursor.byte_offset)).ok()?;
+        let mut raw = Vec::new();
+        let to_read = file_len.saturating_sub(cursor.byte_offset);
+        if to_read == 0 {
+            cursor.mtime_ms = mtime_ms;
+            cursor.file_len = file_len;
+            return None;
+        }
+        file.take(to_read.min(64 * 1024 * 1024))
+            .read_to_end(&mut raw)
+            .ok()?;
+
+        let conv_id = extract_conv_id_from_transcript_path(path);
+        let mut out = Vec::new();
+        let mut consumed = 0usize;
+        for chunk in raw.split_inclusive(|&b| b == b'\n') {
+            if !chunk.ends_with(b"\n") {
+                break; // Leave incomplete trailing line for next poll.
+            }
+            consumed += chunk.len();
+            if chunk.len() > MAX_TRANSCRIPT_LINE_BYTES {
+                continue;
+            }
+            let trimmed = trim_ascii_whitespace(chunk);
+            if trimmed.is_empty()
+                || !trimmed
+                    .windows(b"PLANNER_RESPONSE".len())
+                    .any(|w| w == b"PLANNER_RESPONSE")
+            {
+                continue;
+            }
+            let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(trimmed) else {
+                continue;
+            };
+            if obj.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+                continue;
+            }
+            let input_tokens = obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let cache_read_tokens = obj
+                .get("cache_read_tokens")
+                .or_else(|| obj.get("cached_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cache_write_tokens = obj
+                .get("cache_write_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output_tokens = obj
+                .get("output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .saturating_add(
+                    obj.get("thinking_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
+            let tool_calls = obj
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .map_or(0, |a| u32::try_from(a.len()).unwrap_or(u32::MAX));
+            if input_tokens == 0
+                && output_tokens == 0
+                && cache_read_tokens == 0
+                && cache_write_tokens == 0
+                && tool_calls == 0
+            {
+                continue;
+            }
+            let ts_ms = obj
+                .get("created_at")
+                .or_else(|| obj.get("timestamp"))
+                .and_then(Value::as_str)
+                .and_then(parse_rfc3339_to_epoch_ms)
+                .unwrap_or(mtime_ms);
+            let step_idx = obj
+                .get("step_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(cursor.step_counter);
+            cursor.step_counter = cursor.step_counter.max(step_idx.saturating_add(1));
+            if ts_ms > 0 && ts_ms < min_ts_ms {
+                continue;
+            }
+            let model = obj
+                .get("model")
+                .or_else(|| obj.get("model_name"))
+                .or_else(|| obj.get("modelName"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            out.push(notchi_protocol::UsageRecord {
+                provider: notchi_protocol::AgentProvider::Antigravity,
+                session_id: conv_id.clone(),
+                message_id: Some(format!("ag:{conv_id}:step:{step_idx}")),
+                model,
+                ts_ms,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                reported_cost_usd: None,
+                tokens_available: true,
+                tool_calls,
+            });
+        }
+        cursor.byte_offset = cursor.byte_offset.saturating_add(consumed as u64);
+        cursor.mtime_ms = mtime_ms;
+        cursor.file_len = file_len;
+        Some(out)
+    }
+}
+
+fn collect_transcript_files(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    max_files: usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > max_depth || out.len() >= max_files {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= max_files {
+            break;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if has_symlink_or_reparse_component(&path) {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_transcript_files(&path, depth + 1, max_depth, max_files, out);
+        } else if meta.is_file()
+            && path.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl")
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn extract_conv_id_from_transcript_path(path: &Path) -> String {
+    // `<brain>/.../<conv_id>/.system_generated/logs/transcript.jsonl`
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.file_name().and_then(|n| n.to_str()) == Some(".system_generated") {
+            if let Some(conv) = dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+            {
+                return conv.to_owned();
+            }
+        }
+        cur = dir.parent();
+    }
+    path.parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("antigravity")
+        .to_owned()
+}
+
+#[cfg(test)]
+mod usage_scanner_tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_parses_utc_millis_and_offsets() {
+        assert_eq!(parse_rfc3339_to_epoch_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_to_epoch_ms("1970-01-01T00:00:01.250Z"),
+            Some(1_250)
+        );
+        assert_eq!(
+            parse_rfc3339_to_epoch_ms("1970-01-01T07:00:05+07:00"),
+            Some(5_000)
+        );
+    }
+
+    #[test]
+    fn usage_scanner_reads_history_and_tracks_incremental_appends() -> io::Result<()> {
+        let base = std::env::temp_dir().join(format!(
+            "notchi-ag-usage-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let log_dir = base.join("conv-abc").join(".system_generated").join("logs");
+        fs::create_dir_all(&log_dir)?;
+        let file = log_dir.join("transcript.jsonl");
+        let line1 = r#"{"type":"USER_INPUT","content":"hi"}"#.to_owned() + "\n";
+        let line2 = r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-30T01:00:00Z","model":"gemini-4-neon-high","input_tokens":1200,"cache_read_tokens":300,"output_tokens":450,"tool_calls":[{"name":"view_file"}]}"#.to_owned() + "\n";
+        fs::write(&file, format!("{line1}{line2}"))?;
+
+        let mut scanner = AntigravityUsageScanner::new();
+        let recs = scanner.scan_brain_dirs(std::slice::from_ref(&base), 0);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].session_id, "conv-abc");
+        assert_eq!(recs[0].message_id.as_deref(), Some("ag:conv-abc:step:1"));
+        assert_eq!(recs[0].input_tokens, 1200);
+        assert_eq!(recs[0].cache_read_tokens, 300);
+        assert_eq!(recs[0].output_tokens, 450);
+        assert_eq!(recs[0].tool_calls, 1);
+        assert!(recs[0].tokens_available);
+
+        // Second scan without changes emits nothing.
+        assert!(scanner
+            .scan_brain_dirs(std::slice::from_ref(&base), 0)
+            .is_empty());
+
+        // Append a new step and confirm incremental read picks up only step 2.
+        let line3 = r#"{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-12-30T01:05:00Z","model":"gemini-4-hydrogen-tiered-high","input_tokens":800,"output_tokens":200}"#.to_owned() + "\n";
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(&file)?;
+        f.write_all(line3.as_bytes())?;
+        let recs2 = scanner.scan_brain_dirs(std::slice::from_ref(&base), 0);
+        assert_eq!(recs2.len(), 1);
+        assert_eq!(recs2[0].message_id.as_deref(), Some("ag:conv-abc:step:2"));
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+}

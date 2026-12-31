@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::LyricsError;
 use crate::http::{HttpRequestOptions, HttpTransport, MAX_RESPONSE_BYTES};
-use crate::normalize::{score_candidate, CandidateScoreInput, SpeedVariant, MIN_LINES};
+use crate::normalize::{
+    score_candidate, score_candidate_mv_relaxed, CandidateScoreInput, SpeedVariant, MIN_LINES,
+};
 
 /// Official LRCLIB HTTPS base URL.
 pub const LRCLIB_BASE: &str = "https://lrclib.net";
@@ -468,6 +470,47 @@ pub fn pick_best_record<'a>(
             }
             _ => i64::MIN / 2,
         };
+        let key = (score, neg_diff_ms);
+        match best {
+            Some((best_key, _)) if key <= best_key => {}
+            _ => best = Some((key, rec)),
+        }
+    }
+    best.map(|(_, rec)| rec)
+}
+
+/// Scores and picks the best usable record with relaxed Official-MV duration slack (`-15..=+210 s`).
+#[must_use]
+pub fn pick_best_record_mv_relaxed<'a>(
+    records: &'a [LrclibRecord],
+    query_artist: &str,
+    query_title: &str,
+    mv_duration_s: f64,
+) -> Option<&'a LrclibRecord> {
+    let mut best: Option<((i32, i64), &'a LrclibRecord)> = None;
+    for rec in records {
+        if !rec.is_usable() {
+            continue;
+        }
+        let cand = CandidateScoreInput {
+            title: &rec.track_name,
+            artist: &rec.artist_name,
+            duration_s: rec.duration,
+            has_synced: rec.has_usable_synced(),
+            has_word_sync: rec.has_word_sync || rec.lyricsfile.is_some(),
+            instrumental: rec.instrumental,
+        };
+        let Some(score) =
+            score_candidate_mv_relaxed(query_artist, query_title, mv_duration_s, &cand)
+        else {
+            continue;
+        };
+        let neg_diff_ms = rec
+            .duration
+            .filter(|d| d.is_finite())
+            .map_or(i64::MIN / 2, |d| {
+                -(((mv_duration_s - d).abs() * 1000.0) as i64)
+            });
         let key = (score, neg_diff_ms);
         match best {
             Some((best_key, _)) if key <= best_key => {}

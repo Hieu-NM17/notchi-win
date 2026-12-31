@@ -160,7 +160,7 @@ pub fn is_browser_or_pwa_app_id(app_id: &str) -> bool {
     if cleaned.is_empty() {
         return false;
     }
-    if cleaned.contains("_crx_") {
+    if cleaned.contains("_crx_") || cleaned.contains("youtube") || cleaned.contains("ytmusic") {
         return true;
     }
     matches_browser_id(&cleaned)
@@ -201,7 +201,14 @@ fn matches_browser_id(cleaned: &str) -> bool {
                 return true;
             }
         }
-        if token == "zenbrowser" || token == "arcbrowser" {
+        if token == "zenbrowser"
+            || token == "arcbrowser"
+            || token.contains("coccoc")
+            || token.contains("chromium")
+            || token.contains("thorium")
+            || token.contains("whale")
+            || token.contains("yandex")
+        {
             return true;
         }
         prev_token = token;

@@ -18,7 +18,7 @@ pub mod theme_google;
 
 pub use app_state::{
     ActiveTab, AppState, CoexistenceOverride, DesignStyle, HostEffect, IntegrationStatus,
-    MonitorChoice, NotchSettings, OpenCodeModeOverride, SettingToggle, UiAction,
+    MonitorChoice, NotchSettings, OpenCodeModeOverride, SettingToggle, StatusToast, UiAction,
     ALERT_PREEMPT_DURATION_S, CLOSED_NOTCH_HEIGHT_DP,
 };
 pub use emotion::{

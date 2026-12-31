@@ -661,29 +661,9 @@ pub fn normalize_query(
         if let Some((left_raw, right_raw)) = split {
             let left = clean_title_piece(&left_raw, false);
             let right = clean_title_piece(&right_raw, false);
-            let left_artist = clean_channel_name(&left);
-            // Hypothesis 1: Artist - Title (or Artist | Title)
-            push_unique_hypothesis(
-                &mut hypotheses,
-                TitleHypothesis {
-                    artist: left_artist.clone(),
-                    title: right.clone(),
-                    allow_synced_only_if_duration_fits: false,
-                },
-                MAX_GUESSES,
-            );
-            // Hypothesis 2: Title - Artist (or Title | Artist)
-            push_unique_hypothesis(
-                &mut hypotheses,
-                TitleHypothesis {
-                    artist: clean_channel_name(&right),
-                    title: left.clone(),
-                    allow_synced_only_if_duration_fits: false,
-                },
-                MAX_GUESSES,
-            );
-            if !channel.is_empty() {
-                // Hypothesis 3: Channel artist + left side (e.g. "Như Một Người Rưng - ... | OSAD")
+            let left_noise = left.is_empty() || is_pipe_noise(&left_raw);
+            let right_noise = right.is_empty() || is_pipe_noise(&right_raw);
+            if right_noise && !left_noise {
                 push_unique_hypothesis(
                     &mut hypotheses,
                     TitleHypothesis {
@@ -693,7 +673,8 @@ pub fn normalize_query(
                     },
                     MAX_GUESSES,
                 );
-                // Hypothesis 4: Channel artist + right side
+                (channel.clone(), left)
+            } else if left_noise && !right_noise {
                 push_unique_hypothesis(
                     &mut hypotheses,
                     TitleHypothesis {
@@ -703,8 +684,53 @@ pub fn normalize_query(
                     },
                     MAX_GUESSES,
                 );
+                (channel.clone(), right)
+            } else {
+                let left_artist = clean_channel_name(&left);
+                // Hypothesis 1: Artist - Title (or Artist | Title)
+                push_unique_hypothesis(
+                    &mut hypotheses,
+                    TitleHypothesis {
+                        artist: left_artist.clone(),
+                        title: right.clone(),
+                        allow_synced_only_if_duration_fits: false,
+                    },
+                    MAX_GUESSES,
+                );
+                // Hypothesis 2: Title - Artist (or Title | Artist)
+                push_unique_hypothesis(
+                    &mut hypotheses,
+                    TitleHypothesis {
+                        artist: clean_channel_name(&right),
+                        title: left.clone(),
+                        allow_synced_only_if_duration_fits: false,
+                    },
+                    MAX_GUESSES,
+                );
+                if !channel.is_empty() {
+                    // Hypothesis 3: Channel artist + left side (e.g. "Như Một Người Rưng - ... | OSAD")
+                    push_unique_hypothesis(
+                        &mut hypotheses,
+                        TitleHypothesis {
+                            artist: channel.clone(),
+                            title: left.clone(),
+                            allow_synced_only_if_duration_fits: false,
+                        },
+                        MAX_GUESSES,
+                    );
+                    // Hypothesis 4: Channel artist + right side
+                    push_unique_hypothesis(
+                        &mut hypotheses,
+                        TitleHypothesis {
+                            artist: channel.clone(),
+                            title: right.clone(),
+                            allow_synced_only_if_duration_fits: false,
+                        },
+                        MAX_GUESSES,
+                    );
+                }
+                (left_artist, right)
             }
-            (left_artist, right)
         } else {
             let clean = clean_title_piece(&kept_title_stage, false);
             push_unique_hypothesis(
@@ -1009,6 +1035,79 @@ pub fn score_candidate(
         score += 15;
     }
 
+    if score >= MIN_SCORE {
+        Some(score)
+    } else {
+        None
+    }
+}
+
+/// Relaxed Official-MV scoring fallback allowing `-15..=+210 s` duration slack
+/// (e.g. drama intro/outro skits on YouTube MVs) only when title and artist match strongly.
+#[must_use]
+pub fn score_candidate_mv_relaxed(
+    query_artist: &str,
+    query_title: &str,
+    mv_duration_s: f64,
+    cand: &CandidateScoreInput<'_>,
+) -> Option<i32> {
+    if !mv_duration_s.is_finite() || mv_duration_s < 60.0 {
+        return None;
+    }
+    let cand_s = cand.duration_s?;
+    if !cand_s.is_finite() || cand_s < 45.0 {
+        return None;
+    }
+    let diff = mv_duration_s - cand_s;
+    if !(-15.0..=210.0).contains(&diff) {
+        return None;
+    }
+    let qt = fold_exact(query_title);
+    let ct = fold_exact(cand.title);
+    let qt_a = fold_ascii(query_title);
+    let ct_a = fold_ascii(cand.title);
+    if qt.is_empty() || ct.is_empty() {
+        return None;
+    }
+    let title_exact = qt == ct;
+    let title_overlap = token_overlap(&qt, &ct);
+    let title_ascii_exact = !qt_a.is_empty() && qt_a == ct_a;
+    let title_ascii_overlap = token_overlap(&qt_a, &ct_a);
+    let title_score = if title_exact {
+        40
+    } else if title_overlap >= 0.82 {
+        (title_overlap * 36.0).round() as i32
+    } else if title_ascii_exact {
+        36
+    } else if title_ascii_overlap >= 0.82 {
+        ((title_ascii_overlap * 36.0).round() as i32) - 4
+    } else {
+        return None;
+    };
+
+    let artist_ok = if query_artist.trim().is_empty() {
+        false
+    } else {
+        let qa = fold_ascii(query_artist);
+        let ca = fold_ascii(cand.artist);
+        (!qa.is_empty() && qa == ca)
+            || shares_artist(query_artist, cand.artist)
+            || token_overlap(&qa, &ca) >= 0.70
+    };
+    if !artist_ok {
+        return None;
+    }
+
+    let mut score = title_score + 26;
+    if cand.has_synced {
+        score += 20;
+    }
+    if cand.has_word_sync {
+        score += 15;
+    }
+    if diff.abs() <= 45.0 {
+        score += 8;
+    }
     if score >= MIN_SCORE {
         Some(score)
     } else {

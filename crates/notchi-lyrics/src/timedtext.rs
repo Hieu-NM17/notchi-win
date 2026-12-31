@@ -69,6 +69,16 @@ struct Json3Seg {
 /// Builds the single-shot TimedText URL (never sets `tlang=`).
 #[must_use]
 pub fn build_timedtext_url(video_id: &str, lang: &str) -> Option<String> {
+    build_timedtext_url_with_kind(video_id, lang, None)
+}
+
+/// Builds a TimedText URL with an optional `kind` (e.g. `Some("asr")` for auto captions).
+#[must_use]
+pub fn build_timedtext_url_with_kind(
+    video_id: &str,
+    lang: &str,
+    kind: Option<&str>,
+) -> Option<String> {
     if !is_valid_video_id(video_id) {
         return None;
     }
@@ -81,11 +91,18 @@ pub fn build_timedtext_url(video_id: &str, lang: &str) -> Option<String> {
     {
         return None;
     }
-    Some(format!(
+    let mut url = format!(
         "{TIMEDTEXT_BASE}?v={}&lang={}&fmt=json3",
         encode_query_value(video_id),
         encode_query_value(clean_lang)
-    ))
+    );
+    if let Some(k) = kind.map(str::trim).filter(|k| !k.is_empty()) {
+        if k.len() <= 16 && k.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            url.push_str("&kind=");
+            url.push_str(&encode_query_value(k));
+        }
+    }
+    Some(url)
 }
 
 /// Parses a YouTube `fmt=json3` caption payload into [`ParsedLyrics`], dropping
@@ -183,13 +200,24 @@ pub fn fetch_timedtext_json3(
     video_id: &str,
     lang: &str,
 ) -> TimedTextFetch {
-    let Some(url) = build_timedtext_url(video_id, lang) else {
+    fetch_timedtext_json3_with_kind(transport, video_id, lang, None)
+}
+
+/// Performs a single-shot zero-redirect TimedText fetch supporting optional `kind=asr`.
+pub fn fetch_timedtext_json3_with_kind(
+    transport: &dyn HttpTransport,
+    video_id: &str,
+    lang: &str,
+    kind: Option<&str>,
+) -> TimedTextFetch {
+    let Some(url) = build_timedtext_url_with_kind(video_id, lang, kind) else {
         return TimedTextFetch::NotFound;
     };
     let opts = HttpRequestOptions {
         timeout: TIMEDTEXT_TIMEOUT,
         max_bytes: MAX_RESPONSE_BYTES,
         redirects: RedirectPolicy::Forbid,
+        truncate_on_max_bytes: false,
     };
     let resp = match transport.get_text(&url, &[("Accept", "application/json")], &opts) {
         Ok(r) => r,

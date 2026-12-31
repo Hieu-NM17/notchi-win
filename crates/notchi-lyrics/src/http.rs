@@ -73,6 +73,8 @@ pub struct HttpRequestOptions {
     pub max_bytes: usize,
     /// Redirect handling policy.
     pub redirects: RedirectPolicy,
+    /// When `true`, truncate responses exceeding `max_bytes` instead of returning `BodyTooLarge`.
+    pub truncate_on_max_bytes: bool,
 }
 
 impl Default for HttpRequestOptions {
@@ -81,6 +83,7 @@ impl Default for HttpRequestOptions {
             timeout: DEFAULT_TIMEOUT,
             max_bytes: MAX_RESPONSE_BYTES,
             redirects: RedirectPolicy::default(),
+            truncate_on_max_bytes: false,
         }
     }
 }
@@ -496,6 +499,11 @@ impl CircuitBreaker {
         self.open_until_s = None;
     }
 
+    /// Manually resets the breaker (e.g. explicit user Retry).
+    pub fn reset(&mut self) {
+        self.record_success();
+    }
+
     /// Records a failure and returns the applied wait duration (if the breaker opened).
     pub fn record_failure(&mut self, now_mono_s: f64, retry_after_s: Option<u64>) -> Option<f64> {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
@@ -717,7 +725,11 @@ impl HttpTransport for UreqTransport {
                 .read_to_end(&mut buf)
                 .map_err(|e| HttpError::Network(e.to_string()))?;
             if buf.len() > cap {
-                return Err(HttpError::BodyTooLarge);
+                if options.truncate_on_max_bytes {
+                    buf.truncate(cap);
+                } else {
+                    return Err(HttpError::BodyTooLarge);
+                }
             }
             return Ok(HttpBytesResponse {
                 status,

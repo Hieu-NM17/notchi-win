@@ -808,6 +808,30 @@ impl NotchiStateMachine {
         should_remove
     }
 
+    /// Removes all tracked sessions belonging to `provider` (used immediately when hooks/plugins are uninstalled).
+    pub fn remove_provider_sessions(&mut self, provider: AgentProvider) -> usize {
+        let keys: Vec<ProviderSessionKey> = self
+            .sessions
+            .keys()
+            .filter(|k| k.provider == provider)
+            .cloned()
+            .collect();
+        let count = keys.len();
+        for key in &keys {
+            self.sessions.remove(key);
+            self.last_sync_mono_s.remove(key);
+            self.pending_tool_burst.remove(key);
+        }
+        if self
+            .selected_session
+            .as_ref()
+            .is_some_and(|k| k.provider == provider)
+        {
+            self.selected_session = self.sorted_surfaced_keys().into_iter().next();
+        }
+        count
+    }
+
     /// Updates timers, dwell expirations, sleep transitions, stale subagent reaps, and retirement.
     pub fn tick(&mut self, now_mono_s: f64) -> Vec<ProviderSessionKey> {
         let mut removed = Vec::new();

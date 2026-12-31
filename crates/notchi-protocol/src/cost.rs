@@ -102,9 +102,26 @@ impl PricingCatalog {
         };
         Self {
             models: vec![
-                // Google Antigravity models (reference rates; Antigravity hooks remain
-                // activity-only until/unless token telemetry is provided).
+                // Google Antigravity models (reference rates + Hieu-NM17/token-monitor catalog).
                 m("gemini-neon", "Gemini Neon", 3.00, 15.00, 0.30, 3.75, false),
+                m(
+                    "gemini-4-neon",
+                    "Gemini 4 Neon",
+                    2.50,
+                    15.00,
+                    0.25,
+                    0.625,
+                    false,
+                ),
+                m(
+                    "orchestrator-neon",
+                    "Orchestrator Neon",
+                    2.50,
+                    15.00,
+                    0.25,
+                    0.625,
+                    false,
+                ),
                 m(
                     "gemini-helium",
                     "Gemini Helium",
@@ -112,6 +129,24 @@ impl PricingCatalog {
                     3.00,
                     0.05,
                     0.625,
+                    false,
+                ),
+                m(
+                    "gemini-4-helium",
+                    "Gemini 4 Helium",
+                    0.40,
+                    2.00,
+                    0.04,
+                    0.10,
+                    false,
+                ),
+                m(
+                    "gemini-4-helix",
+                    "Gemini 4 Helix",
+                    0.40,
+                    2.00,
+                    0.04,
+                    0.10,
                     false,
                 ),
                 m(
@@ -124,6 +159,24 @@ impl PricingCatalog {
                     false,
                 ),
                 m(
+                    "gemini-4-carbon",
+                    "Gemini 4 Carbon",
+                    3.00,
+                    15.00,
+                    0.30,
+                    3.75,
+                    false,
+                ),
+                m(
+                    "orchestrator-carbon",
+                    "Orchestrator Carbon",
+                    3.00,
+                    15.00,
+                    0.30,
+                    3.75,
+                    false,
+                ),
+                m(
                     "gemini-hydrogen",
                     "Gemini Hydrogen",
                     0.30,
@@ -133,12 +186,121 @@ impl PricingCatalog {
                     false,
                 ),
                 m(
+                    "gemini-4-hydrogen",
+                    "Gemini 4 Hydrogen",
+                    1.00,
+                    5.00,
+                    0.10,
+                    0.25,
+                    false,
+                ),
+                m(
                     "gemini-argon",
                     "Gemini Argon",
                     5.00,
                     25.00,
                     0.50,
                     6.25,
+                    false,
+                ),
+                m(
+                    "gemini-4-argon",
+                    "Gemini 4 Argon",
+                    5.00,
+                    25.00,
+                    0.50,
+                    6.25,
+                    false,
+                ),
+                m(
+                    "orchestrator-argon",
+                    "Orchestrator Argon",
+                    5.00,
+                    25.00,
+                    0.50,
+                    6.25,
+                    false,
+                ),
+                m(
+                    "orchestrator-opus",
+                    "Orchestrator Opus",
+                    5.00,
+                    25.00,
+                    0.50,
+                    6.25,
+                    false,
+                ),
+                // token-monitor Antigravity placeholder IDs
+                m(
+                    "model_placeholder_m26",
+                    "Claude Opus 4.6",
+                    5.00,
+                    25.00,
+                    0.50,
+                    6.25,
+                    false,
+                ),
+                m(
+                    "model_placeholder_m35",
+                    "Claude Sonnet 4.6",
+                    3.00,
+                    15.00,
+                    0.30,
+                    3.75,
+                    false,
+                ),
+                m(
+                    "model_placeholder_m37",
+                    "Gemini 3.1 Pro",
+                    2.00,
+                    12.00,
+                    0.20,
+                    0.50,
+                    false,
+                ),
+                m(
+                    "model_placeholder_m47",
+                    "Gemini 3.1 Pro",
+                    2.00,
+                    12.00,
+                    0.20,
+                    0.50,
+                    false,
+                ),
+                m(
+                    "model_placeholder_m48",
+                    "Gemini 3 Flash",
+                    0.50,
+                    3.00,
+                    0.05,
+                    0.125,
+                    false,
+                ),
+                m(
+                    "model_placeholder_m18",
+                    "Gemini 2.5 Flash",
+                    0.30,
+                    2.50,
+                    0.075,
+                    0.0,
+                    false,
+                ),
+                m(
+                    "model_placeholder_m41",
+                    "Gemini 2.5 Flash Lite",
+                    0.10,
+                    0.40,
+                    0.01,
+                    0.025,
+                    false,
+                ),
+                m(
+                    "model_placeholder_m19",
+                    "GPT-OSS 120B",
+                    0.15,
+                    0.60,
+                    0.015,
+                    0.0,
                     false,
                 ),
                 // Anthropic Claude family
@@ -175,7 +337,70 @@ impl PricingCatalog {
                 m("gpt-4o", "GPT-4o", 2.50, 10.00, 1.25, 0.0, false),
                 m("o3-mini", "o3-mini", 1.10, 4.40, 0.55, 0.0, false),
                 m("o3", "o3", 2.00, 8.00, 0.50, 0.0, false),
-                // Google Gemini 2.5 family
+                // Google Gemini 3 & 2.5 families
+                m(
+                    "gemini-3.1-flash-low",
+                    "Gemini 3.1 Flash Low",
+                    0.10,
+                    0.40,
+                    0.01,
+                    0.025,
+                    false,
+                ),
+                m(
+                    "gemini-3-flash-low",
+                    "Gemini 3 Flash Low",
+                    0.10,
+                    0.40,
+                    0.01,
+                    0.025,
+                    false,
+                ),
+                m(
+                    "gemini-3.1-flash",
+                    "Gemini 3.1 Flash",
+                    0.50,
+                    3.00,
+                    0.05,
+                    0.125,
+                    false,
+                ),
+                m(
+                    "gemini-3-flash",
+                    "Gemini 3 Flash",
+                    0.50,
+                    3.00,
+                    0.05,
+                    0.125,
+                    false,
+                ),
+                m(
+                    "gemini-3.1-pro",
+                    "Gemini 3.1 Pro",
+                    2.00,
+                    12.00,
+                    0.20,
+                    0.50,
+                    false,
+                ),
+                m(
+                    "gemini-3-pro",
+                    "Gemini 3 Pro",
+                    2.00,
+                    12.00,
+                    0.20,
+                    0.50,
+                    false,
+                ),
+                m(
+                    "gemini-2.5-flash-lite",
+                    "Gemini 2.5 Flash Lite",
+                    0.10,
+                    0.40,
+                    0.01,
+                    0.025,
+                    false,
+                ),
                 m(
                     "gemini-2.5-pro",
                     "Gemini 2.5 Pro",
@@ -214,6 +439,85 @@ impl PricingCatalog {
                 m("local", "Local Model", 0.0, 0.0, 0.0, 0.0, true),
             ],
         }
+    }
+
+    /// Merges pricing entries from `Hieu-NM17/token-monitor`'s `pricing-cache.json`
+    /// (`{ "catalog": { "models": { "<key>": { "input_per_1m": ..., ... } } } }`).
+    /// Returns the number of valid model entries inserted or updated.
+    pub fn merge_token_monitor_cache_json(&mut self, raw: &str) -> usize {
+        const MAX_CACHE_ENTRIES: usize = 512;
+        const MAX_RATE_USD: f64 = 1_000.0;
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return 0;
+        };
+        let Some(models_obj) = doc
+            .get("catalog")
+            .and_then(|c| c.get("models"))
+            .and_then(serde_json::Value::as_object)
+        else {
+            return 0;
+        };
+        let valid_rate = |v: Option<&serde_json::Value>| -> Option<f64> {
+            let n = v.and_then(serde_json::Value::as_f64)?;
+            (n.is_finite() && (0.0..=MAX_RATE_USD).contains(&n)).then_some(n)
+        };
+        let mut updated = 0usize;
+        for (raw_key, val) in models_obj.iter().take(MAX_CACHE_ENTRIES) {
+            let key = raw_key.trim().to_ascii_lowercase();
+            if key.is_empty() || key.len() > 128 {
+                continue;
+            }
+            let Some(obj) = val.as_object() else {
+                continue;
+            };
+            let Some(input) = valid_rate(
+                obj.get("input_per_1m")
+                    .or_else(|| obj.get("input_per_mtok")),
+            ) else {
+                continue;
+            };
+            let Some(output) = valid_rate(
+                obj.get("output_per_1m")
+                    .or_else(|| obj.get("output_per_mtok")),
+            ) else {
+                continue;
+            };
+            let cache_read = valid_rate(
+                obj.get("cache_read_per_1m")
+                    .or_else(|| obj.get("cache_read_per_mtok")),
+            )
+            .unwrap_or(0.0);
+            let cache_write = valid_rate(
+                obj.get("cache_write_per_1m")
+                    .or_else(|| obj.get("cache_write_per_mtok")),
+            )
+            .unwrap_or(0.0);
+            let display_name = obj
+                .get("display_name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw_key)
+                .to_owned();
+            let entry = ModelPricing {
+                model_id: key.clone(),
+                display_name,
+                input_per_mtok: input,
+                output_per_mtok: output,
+                cache_read_per_mtok: cache_read,
+                cache_write_per_mtok: cache_write,
+                is_local: input == 0.0 && output == 0.0 && cache_read == 0.0 && cache_write == 0.0,
+            };
+            if let Some(existing) = self.models.iter_mut().find(|m| m.model_id == key) {
+                *existing = entry;
+            } else if self.models.len() < MAX_CACHE_ENTRIES + 64 {
+                self.models.push(entry);
+            } else {
+                continue;
+            }
+            updated += 1;
+        }
+        updated
     }
 
     /// Finds the best matching pricing entry for a provider model string.
@@ -829,5 +1133,39 @@ mod tests {
         assert_eq!(rollup.usage_pace_ratio(0.0, 0.5), None);
         assert_eq!(rollup.usage_pace_ratio(10.0, 0.0), None);
         assert_eq!(rollup.usage_pace_ratio(f64::NAN, 0.5), None);
+    }
+
+    #[test]
+    fn token_monitor_models_and_pricing_cache_json_merge() {
+        let mut cat = PricingCatalog::default_catalog();
+        assert_eq!(
+            cat.lookup("gemini-4-neon-high").map(|p| p.input_per_mtok),
+            Some(2.50)
+        );
+        assert_eq!(
+            cat.lookup("gemini-4-hydrogen-tiered-high")
+                .map(|p| p.input_per_mtok),
+            Some(1.00)
+        );
+        assert_eq!(
+            cat.lookup("gemini-pro-orchestrator-neon")
+                .map(|p| p.output_per_mtok),
+            Some(15.00)
+        );
+        assert_eq!(
+            cat.lookup("gemini-3.1-flash").map(|p| p.input_per_mtok),
+            Some(0.50)
+        );
+        assert_eq!(
+            cat.lookup("MODEL_PLACEHOLDER_M37")
+                .map(|p| p.display_name.as_str()),
+            Some("Gemini 3.1 Pro")
+        );
+
+        let raw = r#"{"catalog":{"models":{"custom-x":{"display_name":"Custom X","input_per_1m":1.5,"output_per_1m":6.0,"cache_read_per_1m":0.15,"cache_write_per_1m":0.2}}}}"#;
+        assert_eq!(cat.merge_token_monitor_cache_json(raw), 1);
+        let merged = cat.lookup("custom-x").unwrap();
+        assert!((merged.input_per_mtok - 1.5).abs() < 1e-9);
+        assert!((merged.cache_write_per_mtok - 0.2).abs() < 1e-9);
     }
 }

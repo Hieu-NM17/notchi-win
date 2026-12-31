@@ -263,6 +263,18 @@ pub struct IntegrationStatus {
     pub opencode_detected_version: OpenCodeApiVersion,
     pub stale_antigravity_cli_warning: bool,
     pub last_test_hook_result: Option<String>,
+    /// Active progress label while Antigravity install/repair/uninstall/test runs.
+    #[serde(default)]
+    pub antigravity_busy: Option<String>,
+    /// Active progress label while OpenCode install/repair/uninstall runs.
+    #[serde(default)]
+    pub opencode_busy: Option<String>,
+    /// Most recent Antigravity action outcome `(ok, message)`.
+    #[serde(default)]
+    pub antigravity_feedback: Option<(bool, String)>,
+    /// Most recent OpenCode action outcome `(ok, message)`.
+    #[serde(default)]
+    pub opencode_feedback: Option<(bool, String)>,
 }
 
 impl Default for IntegrationStatus {
@@ -273,8 +285,21 @@ impl Default for IntegrationStatus {
             opencode_detected_version: OpenCodeApiVersion::Unknown,
             stale_antigravity_cli_warning: false,
             last_test_hook_result: None,
+            antigravity_busy: None,
+            opencode_busy: None,
+            antigravity_feedback: None,
+            opencode_feedback: None,
         }
     }
+}
+
+/// Transient status pill/toast shown during hook operations and completions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatusToast {
+    pub ok: bool,
+    pub busy: bool,
+    pub message: String,
+    pub until_mono_s: f64,
 }
 
 /// Interactive actions emitted by clicking hit zones or host commands.
@@ -392,6 +417,7 @@ pub struct AppState {
     pub springs: NotchSprings,
     pub alert_preempt_until_mono_s: Option<f64>,
     pub alert_preempt_text: String,
+    pub status_toast: Option<StatusToast>,
     pub wants_keyboard_focus: bool,
     pub shrink_immediate_pending: bool,
     pub hovered_zone: Option<u32>,
@@ -442,6 +468,7 @@ impl AppState {
             springs: NotchSprings::new(150.0, CLOSED_NOTCH_HEIGHT_DP as f64, 6.0, 12.0),
             alert_preempt_until_mono_s: None,
             alert_preempt_text: String::new(),
+            status_toast: None,
             wants_keyboard_focus: false,
             shrink_immediate_pending: false,
             hovered_zone: None,
@@ -453,6 +480,50 @@ impl AppState {
             last_mono_s: 0.0,
             now_epoch_ms: 0,
             host_effects: Vec::new(),
+        }
+    }
+
+    /// Sets or replaces the transient status toast displayed in Settings and closed notch.
+    pub fn set_status_toast(
+        &mut self,
+        ok: bool,
+        busy: bool,
+        message: impl Into<String>,
+        now_mono_s: f64,
+        ttl_s: f64,
+    ) {
+        self.status_toast = Some(StatusToast {
+            ok,
+            busy,
+            message: message.into(),
+            until_mono_s: now_mono_s + ttl_s.max(0.5),
+        });
+    }
+
+    /// Returns the currently visible status toast, if any.
+    #[must_use]
+    pub fn active_status_toast(&self, now_mono_s: f64) -> Option<&StatusToast> {
+        self.status_toast
+            .as_ref()
+            .filter(|t| t.busy || now_mono_s < t.until_mono_s)
+    }
+
+    /// Removes all tracked sessions and emotion state for an uninstalled provider.
+    pub fn purge_provider_sessions(&mut self, provider: AgentProvider) {
+        self.sm.remove_provider_sessions(provider);
+        self.emotions.retain(|k, _| k.provider != provider);
+        if self.drilled_subagent.is_some()
+            && self.sm.active_session().is_none_or(|s| {
+                !s.subagents
+                    .contains_key(self.drilled_subagent.as_deref().unwrap_or(""))
+            })
+        {
+            self.drilled_subagent = None;
+        }
+        if !self.sm.any_waiting_permission() {
+            self.alert_preempt_until_mono_s = None;
+            self.alert_preempt_text.clear();
+            self.springs.set_alert_visible(false);
         }
     }
 
@@ -676,7 +747,9 @@ impl AppState {
                 self.host_effects.push(HostEffect::FocusBrowser);
             }
             UiAction::RetryLyrics => {
-                self.lyrics_loading = true;
+                if self.media.is_some() {
+                    self.lyrics_loading = true;
+                }
                 self.host_effects.push(HostEffect::RetryLyrics);
             }
             UiAction::ToggleSponsorBlockBypass => {
@@ -840,21 +913,58 @@ impl AppState {
                 self.host_effects.push(HostEffect::PersistSettings);
             }
             UiAction::InstallAntigravityHooks => {
+                self.integrations.antigravity_busy =
+                    Some("Installing / repairing hooks…".to_owned());
+                self.integrations.last_test_hook_result = None;
+                self.integrations.antigravity_feedback = None;
+                self.set_status_toast(
+                    true,
+                    true,
+                    "Antigravity: installing hooks…",
+                    now_mono_s,
+                    15.0,
+                );
                 self.host_effects.push(HostEffect::InstallAntigravityHooks);
             }
             UiAction::UninstallAntigravityHooks => {
+                self.integrations.antigravity_busy = Some("Uninstalling hooks…".to_owned());
+                self.integrations.last_test_hook_result = None;
+                self.integrations.antigravity_feedback = None;
+                self.purge_provider_sessions(AgentProvider::Antigravity);
+                self.set_status_toast(
+                    true,
+                    true,
+                    "Antigravity: uninstalling hooks…",
+                    now_mono_s,
+                    15.0,
+                );
                 self.host_effects
                     .push(HostEffect::UninstallAntigravityHooks);
             }
             UiAction::InstallOpenCodePlugin => {
+                self.integrations.opencode_busy = Some("Installing / repairing plugin…".to_owned());
+                self.integrations.opencode_feedback = None;
+                self.set_status_toast(true, true, "OpenCode: installing plugin…", now_mono_s, 15.0);
                 self.host_effects.push(HostEffect::InstallOpenCodePlugin(
                     self.settings.opencode_mode,
                 ));
             }
             UiAction::UninstallOpenCodePlugin => {
+                self.integrations.opencode_busy = Some("Uninstalling plugin…".to_owned());
+                self.integrations.opencode_feedback = None;
+                self.purge_provider_sessions(AgentProvider::OpenCode);
+                self.set_status_toast(
+                    true,
+                    true,
+                    "OpenCode: uninstalling plugin…",
+                    now_mono_s,
+                    15.0,
+                );
                 self.host_effects.push(HostEffect::UninstallOpenCodePlugin);
             }
             UiAction::TestHook => {
+                self.integrations.antigravity_busy = Some("Testing hook…".to_owned());
+                self.set_status_toast(true, true, "Running hook self-test…", now_mono_s, 15.0);
                 self.host_effects.push(HostEffect::TestHook);
             }
             UiAction::FocusEmotionKeyInput => {
@@ -879,6 +989,11 @@ impl AppState {
             if now_mono_s >= until && !self.sm.any_waiting_permission() {
                 self.alert_preempt_until_mono_s = None;
                 self.alert_preempt_text.clear();
+            }
+        }
+        if let Some(ref toast) = self.status_toast {
+            if !toast.busy && now_mono_s >= toast.until_mono_s {
+                self.status_toast = None;
             }
         }
 
@@ -933,7 +1048,7 @@ impl AppState {
             &self.pricing,
             CostWindow::Today,
             now_epoch_ms,
-            Some(AgentProvider::OpenCode),
+            None,
             None,
         );
         if self.usage_budget_usd <= 0.0 || rollup.activity_only {

@@ -10,11 +10,11 @@ use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use image::imageops::FilterType;
 use notchi_lyrics::{is_wide_art, make_track_key, media_kind, MediaBackend};
-use notchi_protocol::{MediaCommand, MediaControls, MediaSnapshot};
+use notchi_protocol::{is_browser_or_pwa_app_id, MediaCommand, MediaControls, MediaSnapshot};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
@@ -215,11 +215,77 @@ impl Drop for SmtcWorker {
     }
 }
 
+const FILETIME_UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+const MAX_TIMELINE_AGE_S: f64 = 43_200.0;
+const POSITION_DRIFT_TOLERANCE_S: f64 = 0.35;
+const MAX_ART_RETRY_POLLS: u8 = 12;
+
+fn current_filetime_ticks() -> Option<i64> {
+    let dur = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let ticks_since_unix = i64::try_from(dur.as_nanos() / 100).ok()?;
+    FILETIME_UNIX_EPOCH_TICKS.checked_add(ticks_since_unix)
+}
+
+fn session_is_playing(session: &GlobalSystemMediaTransportControlsSession) -> bool {
+    session
+        .GetPlaybackInfo()
+        .and_then(|info| info.PlaybackStatus())
+        .is_ok_and(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+}
+
+/// Picks the best active SMTC session, preferring an actively playing browser/web session
+/// over a stale paused `GetCurrentSession()` (e.g. paused Spotify vs playing YouTube).
+fn choose_best_session(
+    mgr: &GlobalSystemMediaTransportControlsSessionManager,
+) -> Option<GlobalSystemMediaTransportControlsSession> {
+    let current = mgr.GetCurrentSession().ok();
+    if let Some(ref cur) = current {
+        if session_is_playing(cur) {
+            return current;
+        }
+    }
+    let mut best_playing_any: Option<GlobalSystemMediaTransportControlsSession> = None;
+    let mut first_session: Option<GlobalSystemMediaTransportControlsSession> = None;
+    if let Ok(sessions) = mgr.GetSessions() {
+        let count = sessions.Size().unwrap_or(0).min(16);
+        for i in 0..count {
+            let Ok(cand) = sessions.GetAt(i) else {
+                continue;
+            };
+            if first_session.is_none() {
+                first_session = Some(cand.clone());
+            }
+            if session_is_playing(&cand) {
+                let app_id = cand
+                    .SourceAppUserModelId()
+                    .map(|s| s.to_string_lossy())
+                    .unwrap_or_default();
+                if is_browser_or_pwa_app_id(&app_id) {
+                    return Some(cand);
+                }
+                if best_playing_any.is_none() {
+                    best_playing_any = Some(cand);
+                }
+            }
+        }
+    }
+    best_playing_any.or(current).or(first_session)
+}
+
 fn snapshots_equivalent(a: &MediaSnapshot, b: &MediaSnapshot) -> bool {
-    let pos_same = if a.is_playing || b.is_playing {
-        (a.position_s - b.position_s).abs() < 0.05
+    let pos_same = if a.is_playing && b.is_playing {
+        let rate = if a.playback_rate.is_finite() && a.playback_rate > 0.05 {
+            a.playback_rate
+        } else {
+            1.0
+        };
+        let dt = (b.position_updated_mono_s - a.position_updated_mono_s).max(0.0);
+        let projected = a.position_s + dt * rate;
+        (projected - b.position_s).abs() < POSITION_DRIFT_TOLERANCE_S
+    } else if a.is_playing || b.is_playing {
+        false
     } else {
-        (a.position_s - b.position_s).abs() < 0.01
+        (a.position_s - b.position_s).abs() < 0.05
     };
     a.track_key == b.track_key
         && a.app_id == b.app_id
@@ -268,6 +334,8 @@ fn smtc_thread_main(
 
         let mut last_track_key: Option<String> = None;
         let mut last_art: Option<DecodedArtwork> = None;
+        let mut art_retry_count: u8 = 0;
+        let mut last_duration_s: f64 = 0.0;
         let mut last_sent_snap: Option<MediaSnapshot> = None;
         let mut last_non_empty: Option<Instant> = None;
         let mut sent_empty = true;
@@ -291,7 +359,7 @@ fn smtc_thread_main(
                     break;
                 }
                 if let Some(ref mgr) = manager {
-                    if let Ok(session) = mgr.GetCurrentSession() {
+                    if let Some(session) = choose_best_session(mgr) {
                         dispatch_smtc_command(&session, cmd, &stop);
                     }
                 }
@@ -305,10 +373,12 @@ fn smtc_thread_main(
                 continue;
             };
 
-            let Ok(session) = mgr.GetCurrentSession() else {
+            let Some(session) = choose_best_session(mgr) else {
                 if !sent_empty && last_non_empty.is_some_and(|t| t.elapsed() >= EMPTY_GRACE) {
                     last_track_key = None;
                     last_art = None;
+                    art_retry_count = 0;
+                    last_duration_s = 0.0;
                     last_sent_snap = None;
                     sent_empty = true;
                     send_smtc_update(
@@ -325,14 +395,33 @@ fn smtc_thread_main(
             };
 
             let now_mono = origin.elapsed().as_secs_f64();
-            let (snapshot, new_art) =
-                read_session(&session, now_mono, last_track_key.as_deref(), &stop);
-            if let Some(snap) = snapshot {
+            let need_art = last_art.is_none() && art_retry_count < MAX_ART_RETRY_POLLS;
+            let (snapshot, new_art) = read_session(
+                &session,
+                now_mono,
+                last_track_key.as_deref(),
+                need_art,
+                &stop,
+            );
+            if let Some(mut snap) = snapshot {
                 last_non_empty = Some(Instant::now());
                 sent_empty = false;
+                let same_track = last_track_key.as_deref() == Some(snap.track_key.as_str());
+                if same_track {
+                    if snap.duration_s <= 0.0 && last_duration_s > 0.0 {
+                        snap.duration_s = last_duration_s;
+                    } else if snap.duration_s > 0.0 {
+                        last_duration_s = snap.duration_s;
+                    }
+                } else {
+                    art_retry_count = 0;
+                    last_duration_s = snap.duration_s.max(0.0);
+                }
+
                 if let Some(art) = new_art {
                     last_track_key = Some(snap.track_key.clone());
                     last_art = Some(art.clone());
+                    art_retry_count = 0;
                     last_sent_snap = Some(snap.clone());
                     send_smtc_update(
                         &update_tx,
@@ -342,9 +431,10 @@ fn smtc_thread_main(
                             artwork: Some(art),
                         },
                     );
-                } else if last_track_key.as_deref() != Some(snap.track_key.as_str()) {
+                } else if !same_track {
                     last_track_key = Some(snap.track_key.clone());
                     last_art = None;
+                    art_retry_count = 1;
                     last_sent_snap = Some(snap.clone());
                     send_smtc_update(
                         &update_tx,
@@ -355,20 +445,22 @@ fn smtc_thread_main(
                         },
                     );
                 } else {
-                    let mut merged = snap;
+                    if last_art.is_none() {
+                        art_retry_count = art_retry_count.saturating_add(1);
+                    }
                     if let Some(ref art) = last_art {
-                        merge_cached_artwork(&mut merged, art);
+                        merge_cached_artwork(&mut snap, art);
                     }
                     let unchanged = last_sent_snap
                         .as_ref()
-                        .is_some_and(|prev| snapshots_equivalent(prev, &merged));
+                        .is_some_and(|prev| snapshots_equivalent(prev, &snap));
                     if !unchanged {
-                        last_sent_snap = Some(merged.clone());
+                        last_sent_snap = Some(snap.clone());
                         send_smtc_update(
                             &update_tx,
                             on_update.as_ref(),
                             SmtcUpdate {
-                                snapshot: Some(merged),
+                                snapshot: Some(snap),
                                 artwork: None,
                             },
                         );
@@ -424,6 +516,7 @@ fn read_session(
     session: &GlobalSystemMediaTransportControlsSession,
     now_mono: f64,
     prev_track_key: Option<&str>,
+    need_art: bool,
     stop: &AtomicBool,
 ) -> (Option<MediaSnapshot>, Option<DecodedArtwork>) {
     let app_id = session
@@ -497,21 +590,46 @@ fn read_session(
 
     let (position_s, duration_s) = match session.GetTimelineProperties() {
         Ok(tl) => {
-            let pos = tl
-                .Position()
-                .map(|t| (t.Duration as f64) / 10_000_000.0)
-                .unwrap_or(0.0);
-            let end = tl
-                .EndTime()
-                .map(|t| (t.Duration as f64) / 10_000_000.0)
-                .unwrap_or(0.0);
-            (pos.max(0.0), end.max(0.0))
+            let start_ticks = tl.StartTime().map(|t| t.Duration).unwrap_or(0).max(0);
+            let end_ticks = tl.EndTime().map(|t| t.Duration).unwrap_or(0).max(0);
+            let raw_pos_ticks = tl.Position().map(|t| t.Duration).unwrap_or(0);
+            let dur_s = if end_ticks > start_ticks {
+                ((end_ticks - start_ticks) as f64 / 10_000_000.0).min(MAX_TIMELINE_AGE_S)
+            } else {
+                0.0
+            };
+            let base_pos_s =
+                (raw_pos_ticks.saturating_sub(start_ticks).max(0) as f64) / 10_000_000.0;
+            let mut pos_s = base_pos_s;
+            if is_playing {
+                if let (Some(now_ft), Ok(last_upd)) =
+                    (current_filetime_ticks(), tl.LastUpdatedTime())
+                {
+                    let upd = last_upd.UniversalTime;
+                    if upd > 0 && now_ft > upd {
+                        let age_s =
+                            (((now_ft - upd) as f64) / 10_000_000.0).clamp(0.0, MAX_TIMELINE_AGE_S);
+                        let eff_rate = if playback_rate.is_finite() && playback_rate > 0.05 {
+                            playback_rate
+                        } else {
+                            1.0
+                        };
+                        pos_s = base_pos_s + age_s * eff_rate;
+                    }
+                }
+            }
+            if dur_s > 0.0 {
+                pos_s = pos_s.min(dur_s);
+            }
+            (pos_s.max(0.0), dur_s.max(0.0))
         }
         Err(_) => (0.0, 0.0),
     };
 
-    // Only decode thumbnail when track changes to keep idle CPU ~0%.
-    let decoded_art = if prev_track_key != Some(track_key.as_str()) {
+    // Decode thumbnail on track change, or retry up to MAX_ART_RETRY_POLLS while missing
+    // (YouTube/Chrome often populates 16:9 thumbnails 200-800ms after Title/Artist).
+    let should_decode_art = prev_track_key != Some(track_key.as_str()) || need_art;
+    let decoded_art = if should_decode_art {
         props
             .Thumbnail()
             .ok()

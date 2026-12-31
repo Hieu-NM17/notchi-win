@@ -439,11 +439,17 @@ pub fn scan_legacy_storage_dir(storage_dir: &Path) -> Result<Vec<UsageRecord>, S
                 .and_then(|s| s.to_str())
                 .unwrap_or_default()
                 .to_string();
+            let mtime_ms = entry_meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|d| u64::try_from(d.as_millis()).ok())
+                .unwrap_or(0);
             let row = RawDbMessage {
                 id: fallback_id,
                 session_id: None,
                 row_type: None,
-                time_created_ms: 0,
+                time_created_ms: mtime_ms,
                 data_json,
             };
             if let Some(rec) = parse_v1_message_row(&row) {
