@@ -1,0 +1,391 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag override (leave empty to use v<version> from Cargo.toml)"
+        required: false
+        default: ""
+        type: string
+      draft:
+        description: "Save release as a draft"
+        required: false
+        default: false
+        type: boolean
+      clobber:
+        description: "Update existing release assets when running manually"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  prepare:
+    name: Check Version & Release State
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version, verify .rc metadata, and check existing release
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_CLOBBER: ${{ inputs.clobber }}
+        run: |
+          set -euo pipefail
+
+          VERSION="$(python3 - <<'PY'
+          import pathlib, tomllib
+          data = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          print(data["workspace"]["package"]["version"])
+          PY
+          )"
+          echo "Workspace version: ${VERSION}"
+
+          for rc in crates/notchi-win/res/notchi-win.rc crates/notchi-hook/res/notchi-hook.rc; do
+            RC_VER="$(python3 - "$rc" <<'PY'
+          import pathlib, re, sys
+          text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          m = re.search(r'VALUE\s+"ProductVersion",\s*"([^"]+)\\0"', text)
+          if not m:
+              raise SystemExit(f"Missing ProductVersion in {sys.argv[1]}")
+          print(m.group(1))
+          PY
+          )"
+            if [[ "$RC_VER" != "$VERSION" ]]; then
+              echo "FAIL: ${rc} ProductVersion (${RC_VER}) does not match Cargo.toml (${VERSION})." >&2
+              exit 1
+            fi
+          done
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "${INPUT_TAG// /}" ]]; then
+            TAG="${INPUT_TAG// /}"
+          elif [[ "$REF_TYPE" == "tag" ]]; then
+            TAG="$REF_NAME"
+            if [[ "$TAG" != "v${VERSION}" ]]; then
+              echo "FAIL: Git tag (${TAG}) does not match Cargo.toml version (v${VERSION})." >&2
+              exit 1
+            fi
+          else
+            TAG="v${VERSION}"
+          fi
+
+          PRERELEASE="false"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          EXISTS="false"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            EXISTS="true"
+          fi
+
+          SHOULD_RELEASE="false"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "$EXISTS" == "false" || "$INPUT_CLOBBER" == "true" ]]; then
+              SHOULD_RELEASE="true"
+            else
+              echo "Release ${TAG} already exists and clobber=false; skipping."
+            fi
+          else
+            if [[ "$EXISTS" == "false" ]]; then
+              SHOULD_RELEASE="true"
+            else
+              echo "Release ${TAG} already exists; skipping automatic release for unchanged version."
+            fi
+          fi
+
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Decision: tag=${TAG}, prerelease=${PRERELEASE}, exists=${EXISTS}, should_release=${SHOULD_RELEASE}"
+
+  build-windows-msvc:
+    name: Build Release (${{ matrix.arch }})
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            arch: x64
+            run_tests: true
+          - target: aarch64-pc-windows-msvc
+            arch: arm64
+            run_tests: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Clippy (${{ matrix.target }})
+        run: cargo clippy --workspace --target ${{ matrix.target }} --locked -- -D warnings
+
+      - name: Build notchi-hook & run Windows tests (${{ matrix.target }})
+        if: matrix.run_tests
+        run: |
+          cargo build -p notchi-hook --target ${{ matrix.target }} --locked
+          cargo test --workspace --target ${{ matrix.target }} --locked
+
+      - name: Build release binaries (${{ matrix.target }})
+        run: cargo build --workspace --release --target ${{ matrix.target }} --locked
+
+      - name: Package ${{ matrix.arch }} release archive
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $stageDir = "stage"
+          $distDir = "dist"
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+          New-Item -ItemType Directory -Path $stageDir, $distDir -Force | Out-Null
+
+          $winExe = "target/$env:TARGET/release/notchi-win.exe"
+          $hookExe = "target/$env:TARGET/release/notchi-hook.exe"
+          $winSize = (Get-Item $winExe).Length
+          $hookSize = (Get-Item $hookExe).Length
+          if ($winSize -ge 12MB) { throw "notchi-win.exe size $winSize exceeds 12 MiB" }
+          if ($hookSize -ge 1MB) { throw "notchi-hook.exe size $hookSize exceeds 1 MiB" }
+
+          Copy-Item $winExe, $hookExe, 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md', 'scripts/install-windows.ps1' -Destination $stageDir
+
+          $winHash = (Get-FileHash -Algorithm SHA256 "$stageDir/notchi-win.exe").Hash.ToLowerInvariant()
+          $hookHash = (Get-FileHash -Algorithm SHA256 "$stageDir/notchi-hook.exe").Hash.ToLowerInvariant()
+          @("$winHash  notchi-win.exe", "$hookHash  notchi-hook.exe") | Set-Content -Encoding ascii "$stageDir/SHA256SUMS.txt"
+
+          $zipName = "notchi-win-$env:TAG-windows-$env:ARCH.zip"
+          Compress-Archive -Path "$stageDir/*" -DestinationPath "$distDir/$zipName" -Force
+          Write-Host "Packaged $distDir/$zipName (notchi-win.exe=$winSize B, notchi-hook.exe=$hookSize B)"
+
+      - name: Upload ${{ matrix.arch }} release zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-zip-${{ matrix.arch }}
+          path: dist/notchi-win-*.zip
+          if-no-files-found: error
+
+  build-linux-mingw:
+    name: Build Release (x64-gnu) & QA Gates
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 (win32 thread model), binutils & zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-x86-64-win32 \
+            binutils-mingw-w64-x86-64 \
+            zip
+
+      - name: Install Rust stable with x86_64-pc-windows-gnu target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-gnu
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-x64-gnu
+
+      - name: Gate 0 — cargo fmt check
+        run: cargo fmt --all -- --check
+
+      - name: Gate 1 — Clippy (Linux & Windows GNU)
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --workspace --target x86_64-pc-windows-gnu --locked -- -D warnings
+
+      - name: Gate 2 — Build notchi-hook & run workspace tests
+        run: |
+          cargo build -p notchi-hook --locked
+          cargo test --workspace --locked
+
+      - name: OpenCode V1 & V2 plugin ESM contract checks (Node 22)
+        run: |
+          node --check crates/notchi-agents/plugins/notchi-win.v1.js
+          node --check crates/notchi-agents/plugins/notchi-win.v2.js
+
+      - name: Gate 3 — Banned crate audit
+        run: |
+          TREE="$(cargo tree -e normal,build --target x86_64-pc-windows-gnu --locked --prefix none)"
+          for banned in openssl-sys aws-lc-sys aws-lc-rs webview2-com tokio rand rusqlite; do
+            if grep -Eq "^${banned} v" <<<"$TREE"; then
+              echo "FAIL: banned crate detected: ${banned}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Build release binaries (x86_64-pc-windows-gnu)
+        run: cargo build --workspace --release --target x86_64-pc-windows-gnu --locked
+
+      - name: Gate 4 — PE32+ & System32 DLL audit
+        run: |
+          chmod +x scripts/check_pe.sh
+          ./scripts/check_pe.sh \
+            target/x86_64-pc-windows-gnu/release/notchi-win.exe \
+            target/x86_64-pc-windows-gnu/release/notchi-hook.exe
+
+      - name: Package x64-gnu release archive
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          rm -rf stage dist
+          mkdir -p stage dist
+          cp target/x86_64-pc-windows-gnu/release/notchi-win.exe stage/
+          cp target/x86_64-pc-windows-gnu/release/notchi-hook.exe stage/
+          cp scripts/install-windows.ps1 README.md LICENSE THIRD_PARTY_NOTICES.md stage/
+          (cd stage && sha256sum notchi-win.exe notchi-hook.exe > SHA256SUMS.txt)
+          (cd stage && zip -9 -r "../dist/notchi-win-${TAG}-windows-x64-gnu.zip" .)
+          ls -lh dist/
+
+      - name: Upload x64-gnu release zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-zip-x64-gnu
+          path: dist/notchi-win-*.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare, build-windows-msvc, build-linux-mingw]
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release zip artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: release-zip-*
+          merge-multiple: true
+
+      - name: Verify archives & generate SHA256SUMS.txt + release notes
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for suffix in x64 arm64 x64-gnu; do
+            f="release-assets/notchi-win-${TAG}-windows-${suffix}.zip"
+            if [[ ! -f "$f" ]]; then
+              echo "FAIL: missing expected release archive: $f" >&2
+              exit 1
+            fi
+          done
+          (cd release-assets && sha256sum notchi-win-*.zip > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+          cat > release-notes.md <<EOF
+          Automated GitHub Actions release for **Notchi for Windows ${TAG}** (Antigravity + OpenCode + Synchronized YouTube Lyrics).
+
+          ### Downloads
+          | File | Target | Notes |
+          |---|---|---|
+          | \`notchi-win-${TAG}-windows-x64.zip\` | \`x86_64-pc-windows-msvc\` | Native Windows x64 (**recommended**) |
+          | \`notchi-win-${TAG}-windows-arm64.zip\` | \`aarch64-pc-windows-msvc\` | Native Windows ARM64 |
+          | \`notchi-win-${TAG}-windows-x64-gnu.zip\` | \`x86_64-pc-windows-gnu\` | MinGW-w64 cross-compiled x64 |
+          | \`SHA256SUMS.txt\` | Checksums | SHA-256 hashes of all archives |
+
+          ### Quick Install (PowerShell)
+          1. Extract the \`.zip\` archive matching your Windows architecture.
+          2. Inside the extracted folder, run:
+             \`\`\`powershell
+             .\install-windows.ps1
+             \`\`\`
+          3. Run \`notchi-win.exe doctor\` to verify Antigravity & OpenCode hook integration health.
+
+          ### Archive SHA-256
+          \`\`\`text
+          $(cat release-assets/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          DRAFT: ${{ inputs.draft }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            "release-assets/notchi-win-${TAG}-windows-x64.zip"
+            "release-assets/notchi-win-${TAG}-windows-arm64.zip"
+            "release-assets/notchi-win-${TAG}-windows-x64-gnu.zip"
+            "release-assets/SHA256SUMS.txt"
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Updating existing release ${TAG}..."
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$TAG" --notes-file release-notes.md
+          else
+            ARGS=(
+              "$TAG"
+              --target "$TARGET_SHA"
+              --title "Notchi for Windows ${TAG}"
+              --generate-notes
+              --notes "$(cat release-notes.md)"
+            )
+            if [[ "$PRERELEASE" == "true" ]]; then
+              ARGS+=(--prerelease)
+            fi
+            if [[ "$DRAFT" == "true" ]]; then
+              ARGS+=(--draft)
+            fi
+            gh release create "${ARGS[@]}" "${ASSETS[@]}"
+          fi

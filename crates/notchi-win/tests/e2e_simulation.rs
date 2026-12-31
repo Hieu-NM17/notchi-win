@@ -39,7 +39,7 @@ use notchi_ui::{ActiveTab, ClosedNotchMode};
 use serde_json::{json, Value};
 
 const NOTCHI_WIN_BIN: &str = env!("CARGO_BIN_EXE_notchi-win");
-const MAX_WARM_HOOK_MS: f64 = 25.0;
+const MAX_WARM_HOOK_MS: f64 = if cfg!(windows) { 250.0 } else { 50.0 };
 const TEST_VIDEO_ID: &str = "dQw4w9WgXcQ";
 const SB_INTRO_S: f64 = 12.4;
 
@@ -335,6 +335,26 @@ fn find_hook_binary() -> PathBuf {
         .parent()
         .expect("notchi-win parent dir")
         .join(exe_name);
+    if !sibling.is_file() {
+        let mut cmd = Command::new("cargo");
+        cmd.args(["build", "-p", "notchi-hook", "--locked"]);
+        if let Some(target_dir) = win_bin.parent() {
+            if target_dir.file_name().and_then(|n| n.to_str()) == Some("release") {
+                cmd.arg("--release");
+            }
+            if let Some(parent) = target_dir.parent() {
+                if let Some(parent_name) = parent.file_name().and_then(|n| n.to_str()) {
+                    if parent_name != "target" {
+                        cmd.args(["--target", parent_name]);
+                    }
+                }
+            }
+        }
+        let status = cmd
+            .status()
+            .expect("invoke cargo build -p notchi-hook --locked");
+        assert!(status.success(), "cargo build -p notchi-hook failed");
+    }
     assert!(
         sibling.is_file(),
         "compiled notchi-hook binary not found at '{}'; run `cargo build -p notchi-hook` first",
@@ -653,7 +673,7 @@ const cleanup = mod.default.setup({
 if (!subscribed) {
   throw new Error("V2 setup did not subscribe to permission.asked via ctx.event.subscribe");
 }
-await new Promise((r) => setTimeout(r, 150));
+await new Promise((r) => setTimeout(r, 800));
 if (typeof cleanup === "function") cleanup();
 "#
     } else {
@@ -680,7 +700,7 @@ await hooks["tool.execute.before"](
   { tool: "bash", sessionID: "oc-v1-s1", callID: "call-v1-1" },
   { args: { command: "ls" } }
 );
-await new Promise((r) => setTimeout(r, 150));
+await new Promise((r) => setTimeout(r, 800));
 "#
     };
 

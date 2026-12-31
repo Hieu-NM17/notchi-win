@@ -52,8 +52,10 @@ jobs:
       - name: Gate 1 — Clippy (x86_64-pc-windows-gnu)
         run: cargo clippy --workspace --target x86_64-pc-windows-gnu --locked -- -D warnings
 
-      - name: Gate 2 — Workspace unit & integration tests
-        run: cargo test --workspace --locked
+      - name: Gate 2 — Build notchi-hook & run workspace unit/integration tests
+        run: |
+          cargo build -p notchi-hook --locked
+          cargo test --workspace --locked
 
       - name: OpenCode V1 & V2 plugin syntax & ESM contract checks (Node 22)
         run: |
@@ -169,7 +171,9 @@ jobs:
 
       - name: Native Windows tests (${{ matrix.target }})
         if: matrix.run_tests
-        run: cargo test --workspace --target ${{ matrix.target }} --locked
+        run: |
+          cargo build -p notchi-hook --target ${{ matrix.target }} --locked
+          cargo test --workspace --target ${{ matrix.target }} --locked
 
       - name: Release build (${{ matrix.target }})
         run: cargo build --workspace --release --target ${{ matrix.target }} --locked
@@ -190,7 +194,7 @@ jobs:
           Copy-Item $winExe, $hookExe, 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'scripts/install-windows.ps1' -Destination $outDir
           $winHash = (Get-FileHash -Algorithm SHA256 "$outDir/notchi-win.exe").Hash.ToLowerInvariant()
           $hookHash = (Get-FileHash -Algorithm SHA256 "$outDir/notchi-hook.exe").Hash.ToLowerInvariant()
-          @("$winHash  notchi-win.exe", "$hookHash  notchi-hook.exe") | Set-Content -Encoding UTF8 "$outDir/SHA256SUMS.txt"
+          @("$winHash  notchi-win.exe", "$hookHash  notchi-hook.exe") | Set-Content -Encoding ascii "$outDir/SHA256SUMS.txt"
           Get-Content "$outDir/SHA256SUMS.txt"
 
       - name: Upload ${{ matrix.target }} artifacts

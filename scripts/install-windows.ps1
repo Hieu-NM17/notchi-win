@@ -100,7 +100,7 @@ function Read-ChecksumManifest {
 
     $map = @{}
     foreach ($rawLine in (Get-Content -LiteralPath $ManifestPath -Encoding UTF8)) {
-        $line = $rawLine.Trim()
+        $line = $rawLine.Trim().TrimStart([char]0xFEFF)
         if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith('#')) {
             continue
         }

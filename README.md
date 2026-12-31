@@ -211,6 +211,31 @@ bash -n scripts/check_pe.sh
 
 ---
 
+## Releases & Auto-Release (CI/CD)
+
+Prebuilt Windows bundles are published automatically on **GitHub Releases** (`https://github.com/Hieu-NM17/notchi-win/releases`):
+
+- `notchi-win-v<version>-windows-x64.zip` — Native Windows MSVC (`x86_64-pc-windows-msvc`, recommended)
+- `notchi-win-v<version>-windows-arm64.zip` — Native Windows ARM64 MSVC (`aarch64-pc-windows-msvc`)
+- `notchi-win-v<version>-windows-x64-gnu.zip` — MinGW-w64 cross-compiled (`x86_64-pc-windows-gnu`)
+- `SHA256SUMS.txt` — SHA-256 checksums for all release archives
+
+Each `.zip` contains `notchi-win.exe`, `notchi-hook.exe`, `install-windows.ps1`, `README.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, and per-binary `SHA256SUMS.txt`. Extract and run `.\install-windows.ps1` in PowerShell.
+
+### Automatic release on new versions
+
+[`.github/workflows/release.yml`](.github/workflows/release.yml) runs automatically on every push to `main` (and on `v*.*.*` tag pushes or manual `workflow_dispatch`). Whenever `[workspace.package].version` in `Cargo.toml` does not yet have a matching GitHub Release `v<version>`, Actions validates `.rc` versions, builds & tests all 3 targets, runs PE32+ checks, and publishes the release automatically.
+
+To cut a new release:
+
+```bash
+./scripts/bump-version.sh 0.2.0
+git commit -am "chore(release): bump version to 0.2.0"
+git push origin main
+```
+
+---
+
 ## License & Attribution
 
 - Licensed under **`GPL-3.0-only`** — see [`LICENSE`](LICENSE).

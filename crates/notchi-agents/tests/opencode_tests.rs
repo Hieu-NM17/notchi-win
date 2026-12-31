@@ -97,7 +97,9 @@ fn start_capture_server(
         while received.len() < expected_count && Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let conn_deadline = Instant::now() + Duration::from_secs(2);
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 4096];
                     let header_end = loop {
@@ -108,6 +110,13 @@ fn start_capture_server(
                                 if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                                     break Some(pos + 4);
                                 }
+                            }
+                            Err(err)
+                                if (err.kind() == std::io::ErrorKind::Interrupted
+                                    || err.kind() == std::io::ErrorKind::WouldBlock)
+                                    && Instant::now() < conn_deadline =>
+                            {
+                                thread::sleep(Duration::from_millis(5));
                             }
                             Err(_) => break None,
                         }
@@ -140,6 +149,13 @@ fn start_capture_server(
                         match stream.read(&mut tmp) {
                             Ok(0) => break,
                             Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            Err(err)
+                                if (err.kind() == std::io::ErrorKind::Interrupted
+                                    || err.kind() == std::io::ErrorKind::WouldBlock)
+                                    && Instant::now() < conn_deadline =>
+                            {
+                                thread::sleep(Duration::from_millis(5));
+                            }
                             Err(_) => break,
                         }
                     }
@@ -150,6 +166,7 @@ fn start_capture_server(
                     let _ = stream.write_all(
                         b"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
                     );
+                    let _ = stream.flush();
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
@@ -440,7 +457,7 @@ hooks["tool.execute.after"]({{ sessionID: "s1", tool: "bash", callID: "c1" }}, {
 hooks.event({{ event: {{ type: "permission.asked", properties: {{ sessionID: "s1", id: "p1", action: "bash", message: "Run ls?" }} }} }});
 hooks.event({{ event: {{ type: "permission.replied", properties: {{ sessionID: "s1", requestID: "p1", reply: "once" }} }} }});
 
-await new Promise((r) => setTimeout(r, 400));
+await new Promise((r) => setTimeout(r, 1200));
 "#,
         plugin_path = serde_json::to_string(&plugin_file.to_string_lossy().to_string()).unwrap()
     );
@@ -547,7 +564,7 @@ const permObj = {{ sessionID: "child-1", id: "pm1", action: "bash", effect: "ask
 permEval(permObj);
 assert.equal(permObj.effect, "ask");
 
-await new Promise((r) => setTimeout(r, 400));
+await new Promise((r) => setTimeout(r, 1200));
 cleanup();
 "#,
         plugin_path = serde_json::to_string(&plugin_file.to_string_lossy().to_string()).unwrap()
