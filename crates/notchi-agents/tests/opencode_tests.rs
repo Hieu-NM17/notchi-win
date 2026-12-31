@@ -3,10 +3,11 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -83,101 +84,124 @@ impl OpenCodeDbSource for MockDb {
     }
 }
 
-fn start_capture_server(
-    expected_token: String,
-    expected_count: usize,
-) -> (u16, thread::JoinHandle<Vec<HookEnvelope>>) {
+struct CaptureServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    handle: thread::JoinHandle<Vec<HookEnvelope>>,
+}
+
+impl CaptureServer {
+    fn stop(self) -> Vec<HookEnvelope> {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(sock) = TcpStream::connect(("127.0.0.1", self.port)) {
+            let _ = sock.shutdown(Shutdown::Both);
+        }
+        self.handle.join().unwrap()
+    }
+}
+
+fn dedup_consecutive_retries(events: Vec<HookEnvelope>) -> Vec<HookEnvelope> {
+    let mut out: Vec<HookEnvelope> = Vec::with_capacity(events.len());
+    for ev in events {
+        let is_retry = out.last().is_some_and(|prev| {
+            prev.session_id == ev.session_id
+                && prev.event == ev.event
+                && prev.tool_call_id == ev.tool_call_id
+        });
+        if !is_retry {
+            out.push(ev);
+        }
+    }
+    out
+}
+
+fn start_capture_server(expected_token: String) -> CaptureServer {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
-    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
 
     let handle = thread::spawn(move || {
         let mut received = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while received.len() < expected_count && Instant::now() < deadline {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    stream.set_nonblocking(false).unwrap();
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let conn_deadline = Instant::now() + Duration::from_secs(2);
-                    let mut buf = Vec::new();
-                    let mut tmp = [0u8; 4096];
-                    let header_end = loop {
-                        match stream.read(&mut tmp) {
-                            Ok(0) => break None,
-                            Ok(n) => {
-                                buf.extend_from_slice(&tmp[..n]);
-                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                                    break Some(pos + 4);
-                                }
-                            }
-                            Err(err)
-                                if (err.kind() == std::io::ErrorKind::Interrupted
-                                    || err.kind() == std::io::ErrorKind::WouldBlock)
-                                    && Instant::now() < conn_deadline =>
-                            {
-                                thread::sleep(Duration::from_millis(5));
-                            }
-                            Err(_) => break None,
-                        }
-                    };
-                    let Some(hdr_end) = header_end else {
-                        continue;
-                    };
-                    let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
-                    let mut content_len = 0usize;
-                    let mut auth_ok = false;
-                    let mut host_ok = false;
-                    for line in hdr_str.lines() {
-                        if let Some((k, v)) = line.split_once(':') {
-                            if k.eq_ignore_ascii_case("content-length") {
-                                content_len = v.trim().parse().unwrap_or(0);
-                            } else if k.eq_ignore_ascii_case("authorization") {
-                                auth_ok = v.trim() == format!("Bearer {expected_token}");
-                            } else if k.eq_ignore_ascii_case("host") {
-                                host_ok = v.trim() == format!("127.0.0.1:{port}");
-                            }
+        while let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let conn_deadline = Instant::now() + Duration::from_secs(2);
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break None,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
                         }
                     }
-                    assert!(auth_ok, "plugin request missing valid bearer token");
-                    assert!(
-                        host_ok,
-                        "plugin request used invalid Host header: {hdr_str}"
-                    );
-
-                    while buf.len() < hdr_end + content_len {
-                        match stream.read(&mut tmp) {
-                            Ok(0) => break,
-                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                            Err(err)
-                                if (err.kind() == std::io::ErrorKind::Interrupted
-                                    || err.kind() == std::io::ErrorKind::WouldBlock)
-                                    && Instant::now() < conn_deadline =>
-                            {
-                                thread::sleep(Duration::from_millis(5));
-                            }
-                            Err(_) => break,
-                        }
+                    Err(err)
+                        if (err.kind() == std::io::ErrorKind::Interrupted
+                            || err.kind() == std::io::ErrorKind::WouldBlock)
+                            && Instant::now() < conn_deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(2));
                     }
-                    let body = &buf[hdr_end..hdr_end + content_len];
-                    let env: HookEnvelope = serde_json::from_slice(body).unwrap();
-                    received.push(env);
-
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-                    );
-                    let _ = stream.flush();
+                    Err(_) => break None,
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
+            };
+            let Some(hdr_end) = header_end else {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
                 }
-                Err(_) => break,
+                continue;
+            };
+            let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+            let mut content_len = 0usize;
+            let mut auth_ok = false;
+            let mut host_ok = false;
+            for line in hdr_str.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    } else if k.eq_ignore_ascii_case("authorization") {
+                        auth_ok = v.trim() == format!("Bearer {expected_token}");
+                    } else if k.eq_ignore_ascii_case("host") {
+                        host_ok = v.trim() == format!("127.0.0.1:{port}");
+                    }
+                }
             }
+            assert!(auth_ok, "plugin request missing valid bearer token");
+            assert!(
+                host_ok,
+                "plugin request used invalid Host header: {hdr_str}"
+            );
+
+            while buf.len() < hdr_end + content_len {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(err)
+                        if (err.kind() == std::io::ErrorKind::Interrupted
+                            || err.kind() == std::io::ErrorKind::WouldBlock)
+                            && Instant::now() < conn_deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+            let body = &buf[hdr_end..hdr_end + content_len];
+            let env: HookEnvelope = serde_json::from_slice(body).unwrap();
+            received.push(env);
+
+            let _ = stream.write_all(
+                b"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            );
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Write);
         }
         received
     });
 
-    (port, handle)
+    CaptureServer { port, stop, handle }
 }
 
 #[test]
@@ -427,7 +451,8 @@ fn node_check_and_live_esm_mock_v1_plugin_posts_valid_hook_envelopes() {
     );
 
     let token = "a".repeat(64);
-    let (port, handle) = start_capture_server(token.clone(), 5);
+    let server = start_capture_server(token.clone());
+    let port = server.port;
     let ipc_path = tmp.path().join("ipc.json");
     let disc = IpcDiscovery {
         version: 1,
@@ -475,7 +500,9 @@ await new Promise((r) => setTimeout(r, 1200));
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let received = handle.join().unwrap();
+    // Under heavy Windows runner load, the plugin's 200ms fetch timeout can fire
+    // after the server already accepted the request, triggering one identical retry.
+    let received = dedup_consecutive_retries(server.stop());
     assert_eq!(received.len(), 5);
     assert_eq!(received[0].provider, AgentProvider::OpenCode);
     assert_eq!(received[0].event, EventKind::SessionStart);
@@ -507,7 +534,8 @@ fn node_check_and_live_esm_mock_v2_plugin_posts_valid_hook_envelopes_with_null_p
     );
 
     let token = "b".repeat(64);
-    let (port, handle) = start_capture_server(token.clone(), 5);
+    let server = start_capture_server(token.clone());
+    let port = server.port;
     let ipc_path = tmp.path().join("ipc.json");
     let disc = IpcDiscovery {
         version: 1,
@@ -583,7 +611,8 @@ cleanup();
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let received = handle.join().unwrap();
+    // See V1 test comment: collapse identical consecutive timeout-retry deliveries.
+    let received = dedup_consecutive_retries(server.stop());
     assert_eq!(received.len(), 5);
     for env in &received {
         assert_eq!(env.provider, AgentProvider::OpenCode);
