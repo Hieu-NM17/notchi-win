@@ -53,7 +53,19 @@ for rc_rel in (
         raise SystemExit(f"Error: failed to update version fields in {rc_rel}: {(c1, c2, c3, c4)}")
     rc_path.write_text(text, encoding="utf-8")
 
-print(f"Updated Cargo.toml and .rc version metadata to {new_ver} ({rc_num}).")
+manifest_path = pathlib.Path("crates/notchi-win/res/notchi-win.manifest")
+manifest_text = manifest_path.read_text(encoding="utf-8")
+updated_manifest, mc = re.subn(
+    r'(<assemblyIdentity[^>]*\bversion=")[0-9.]+(")',
+    rf'\g<1>{rc_num.replace(",", ".")}\g<2>',
+    manifest_text,
+    count=1,
+)
+if mc != 1:
+    raise SystemExit("Error: failed to update assemblyIdentity version in notchi-win.manifest")
+manifest_path.write_text(updated_manifest, encoding="utf-8")
+
+print(f"Updated Cargo.toml, .rc, and manifest version metadata to {new_ver} ({rc_num}).")
 PY
 
 cargo check --workspace
