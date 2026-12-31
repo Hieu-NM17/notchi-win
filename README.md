@@ -215,22 +215,31 @@ bash -n scripts/check_pe.sh
 
 Prebuilt Windows bundles are published automatically on **GitHub Releases** (`https://github.com/Hieu-NM17/notchi-win/releases`):
 
-- `notchi-win-v<version>-windows-x64.zip` — Native Windows MSVC (`x86_64-pc-windows-msvc`, recommended)
-- `notchi-win-v<version>-windows-arm64.zip` — Native Windows ARM64 MSVC (`aarch64-pc-windows-msvc`)
-- `notchi-win-v<version>-windows-x64-gnu.zip` — MinGW-w64 cross-compiled (`x86_64-pc-windows-gnu`)
-- `SHA256SUMS.txt` — SHA-256 checksums for all release archives
+| File | Target | Edition |
+|---|---|---|
+| `notchi-win-v<version>-windows-x64.zip` | `x86_64-pc-windows-msvc` | Standard installer bundle (**recommended**) |
+| `notchi-win-v<version>-windows-x64-portable.zip` | `x86_64-pc-windows-msvc` | Portable folder (`.\data\`, zero `%LOCALAPPDATA%`) |
+| `notchi-win-v<version>-windows-x64-portable.exe` | `x86_64-pc-windows-msvc` | Single-file portable exe (embedded `notchi-hook.exe`) |
+| `notchi-win-v<version>-windows-arm64.zip` | `aarch64-pc-windows-msvc` | Standard installer bundle (ARM64) |
+| `notchi-win-v<version>-windows-arm64-portable.zip` | `aarch64-pc-windows-msvc` | Portable folder (ARM64) |
+| `notchi-win-v<version>-windows-arm64-portable.exe` | `aarch64-pc-windows-msvc` | Single-file portable exe (ARM64) |
+| `notchi-win-v<version>-windows-x64-gnu.zip` | `x86_64-pc-windows-gnu` | Standard MinGW-w64 cross-compiled x64 |
+| `notchi-win-v<version>-windows-x64-gnu-portable.zip` | `x86_64-pc-windows-gnu` | Portable folder MinGW-w64 x64 |
+| `SHA256SUMS.txt` | Checksums | SHA-256 checksums for all release assets |
 
-Each `.zip` contains `notchi-win.exe`, `notchi-hook.exe`, `install-windows.ps1`, `README.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, and per-binary `SHA256SUMS.txt`. Extract and run `.\install-windows.ps1` in PowerShell.
+- **Standard install:** Extract `*-windows-x64.zip` and run `.\install-windows.ps1` in PowerShell.
+- **Portable folder:** Extract `*-portable.zip` anywhere and launch `notchi-win.exe` — settings, lyrics cache, and `ipc.json` stay in `.\data\`, and `portable.mode` disables Windows Registry autostart writes. Run `.\portable-hooks.ps1` (or `.\portable-hooks.ps1 -Disable`) to attach/detach Antigravity & OpenCode hooks directly to that portable folder.
+- **Single-file portable:** Drop `*-portable.exe` anywhere and run it directly — state lives in `.\notchi-win-data\`, and the embedded `notchi-hook.exe` is extracted into `.\notchi-win-data\bin\` on demand.
 
 ### Automatic release on new versions
 
-[`.github/workflows/release.yml`](.github/workflows/release.yml) runs automatically on every push to `main` (and on `v*.*.*` tag pushes or manual `workflow_dispatch`). Whenever `[workspace.package].version` in `Cargo.toml` does not yet have a matching GitHub Release `v<version>`, Actions validates `.rc` versions, builds & tests all 3 targets, runs PE32+ checks, and publishes the release automatically.
+[`.github/workflows/release.yml`](.github/workflows/release.yml) runs automatically on every push to `main` (and on `v*.*.*` tag pushes or manual `workflow_dispatch`). Whenever `[workspace.package].version` in `Cargo.toml` does not yet have a matching GitHub Release `v<version>`, Actions validates `.rc` versions, builds & tests all 3 targets (both Standard and Portable editions), runs PE32+ checks, and publishes the release automatically.
 
 To cut a new release:
 
 ```bash
-./scripts/bump-version.sh 0.2.0
-git commit -am "chore(release): bump version to 0.2.0"
+./scripts/bump-version.sh 0.3.0
+git commit -am "chore(release): bump version to 0.3.0"
 git push origin main
 ```
 

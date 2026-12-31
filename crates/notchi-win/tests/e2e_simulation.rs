@@ -1762,3 +1762,114 @@ fn scenarios_2_to_4_live_daemon_hook_opencode_security_and_lyrics() {
         "[E2E Fail-Open PASS] dead_port={dead_pre_ms:.2}ms missing_ipc_stop={dead_stop_ms:.2}ms exit=0"
     );
 }
+
+#[test]
+fn scenario_5_portable_mode_zero_localappdata_footprint() {
+    let hook_bin = find_hook_binary();
+    let root = TempDir::new("s5-portable");
+    let portable_dir = root.path().join("NotchiWinPortable");
+    let fake_local = root.path().join("fake_localappdata");
+    let fake_xdg_state = root.path().join("fake_xdg_state");
+    let fake_home = root.path().join("fake_home");
+    let ready_file = root.path().join("portable-ready.json");
+    fs::create_dir_all(&portable_dir).expect("create portable_dir");
+    fs::create_dir_all(&fake_local).expect("create fake_local");
+    fs::create_dir_all(&fake_xdg_state).expect("create fake_xdg_state");
+    fs::create_dir_all(&fake_home).expect("create fake_home");
+
+    let win_name = if cfg!(windows) {
+        "notchi-win.exe"
+    } else {
+        "notchi-win"
+    };
+    let hook_name = if cfg!(windows) {
+        "notchi-hook.exe"
+    } else {
+        "notchi-hook"
+    };
+    let portable_win = portable_dir.join(win_name);
+    let portable_hook = portable_dir.join(hook_name);
+    fs::copy(NOTCHI_WIN_BIN, &portable_win).expect("copy notchi-win into portable dir");
+    fs::copy(&hook_bin, &portable_hook).expect("copy notchi-hook into portable dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&portable_win, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&portable_hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(portable_dir.join("portable.mode"), b"").expect("write portable.mode marker");
+
+    // Start without --data-dir or --ipc-file: portable.mode must isolate state to ./data/.
+    let child = Command::new(&portable_win)
+        .args([
+            "--headless",
+            "--portable",
+            "--ready-file",
+            ready_file.to_str().unwrap(),
+        ])
+        .env("LOCALAPPDATA", &fake_local)
+        .env("XDG_STATE_HOME", &fake_xdg_state)
+        .env("HOME", &fake_home)
+        .env_remove("NOTCHI_WIN_DATA_DIR")
+        .env_remove("NOTCHI_IPC_DISCOVERY")
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn portable notchi-win --headless --portable");
+    let mut daemon = ChildGuard::new(child);
+
+    let expected_ipc = portable_dir.join("data").join("ipc.json");
+    let disc = wait_for_daemon_ready(&ready_file, &expected_ipc);
+    daemon.port_hint = Some(disc.port);
+
+    // Zero footprint outside the portable directory.
+    assert!(!fake_local.join("NotchiWin").exists());
+    assert!(!fake_xdg_state.join("notchi-win").exists());
+    assert!(!fake_home.join(".local").exists());
+
+    // Fire portable notchi-hook WITHOUT --ipc-file or NOTCHI_IPC_DISCOVERY!
+    let mut hook_child = Command::new(&portable_hook)
+        .env("LOCALAPPDATA", &fake_local)
+        .env("XDG_STATE_HOME", &fake_xdg_state)
+        .env("HOME", &fake_home)
+        .env_remove("NOTCHI_IPC_DISCOVERY")
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn portable notchi-hook");
+    let payload = json!({
+        "conversationId": "ag-portable-1",
+        "hookEventName": "PreInvocation",
+        "invocationNum": 0,
+        "cwd": "/tmp/portable-demo",
+        "lastUserInput": "Portable test!"
+    });
+    hook_child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(&serde_json::to_vec(&payload).unwrap())
+        .expect("write payload");
+    let hook_out = hook_child.wait_with_output().expect("wait portable hook");
+    assert_eq!(hook_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&hook_out.stdout).trim(), "{}");
+
+    poll_state_until(
+        disc.port,
+        &disc.token,
+        Duration::from_secs(2),
+        "portable session discovered via ./data/ipc.json",
+        |s| {
+            s["active_sessions"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|item| item["session_id"].as_str() == Some("ag-portable-1"))
+            })
+        },
+    );
+
+    daemon.kill_and_wait();
+    eprintln!("[E2E Scenario 5 PASS] portable.mode isolated ./data/ipc.json and auto-discovered by sibling notchi-hook");
+}

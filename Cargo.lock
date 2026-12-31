@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "notchi-agents"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "notchi-protocol",
  "serde",
@@ -335,14 +335,14 @@ dependencies = [
 
 [[package]]
 name = "notchi-hook"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-resource",
 ]
 
 [[package]]
 name = "notchi-lyrics"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "notchi-protocol",
  "percent-encoding",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "notchi-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "notchi-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "notchi-agents",
  "notchi-lyrics",
@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "notchi-win"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-resource",
  "getrandom",

@@ -710,6 +710,45 @@ where
     paths
 }
 
+/// Resolves ordered `ipc.json` candidate paths including portable sibling/parent locations.
+///
+/// When `cli_ipc_file` is `None` and `NOTCHI_IPC_DISCOVERY` is unset, prepends:
+/// - `<exe_dir>/data/ipc.json` (portable `.zip` folder layout)
+/// - `<exe_dir>/notchi-win-data/ipc.json` (standalone single-file portable layout)
+/// - `<exe_dir_parent>/ipc.json` when `<exe_dir>` is named `bin` (extracted `<data_dir>/bin/notchi-hook`)
+pub fn resolve_ipc_candidates_with_exe<F>(
+    cli_ipc_file: Option<&Path>,
+    exe_path: Option<&Path>,
+    get_var: F,
+) -> Vec<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(explicit) = cli_ipc_file {
+        return vec![explicit.to_path_buf()];
+    }
+    if let Some(override_path) = get_var("NOTCHI_IPC_DISCOVERY").filter(|v| !v.trim().is_empty()) {
+        return vec![PathBuf::from(override_path)];
+    }
+
+    let mut paths = Vec::with_capacity(8);
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        if !exe_dir.as_os_str().is_empty() {
+            paths.push(exe_dir.join("data").join("ipc.json"));
+            paths.push(exe_dir.join("notchi-win-data").join("ipc.json"));
+            if exe_dir.file_name().and_then(|n| n.to_str()) == Some("bin") {
+                if let Some(parent_dir) = exe_dir.parent() {
+                    if !parent_dir.as_os_str().is_empty() {
+                        paths.push(parent_dir.join("ipc.json"));
+                    }
+                }
+            }
+        }
+    }
+    paths.extend(resolve_ipc_candidates_from(None, get_var));
+    paths
+}
+
 /// Reads and validates the first existing `ipc.json` from `candidates`.
 pub fn load_ipc_discovery(candidates: &[PathBuf]) -> Result<(PathBuf, IpcDiscovery), &'static str> {
     if candidates.is_empty() {
@@ -1068,5 +1107,42 @@ mod tests {
         assert_eq!(parsed.fully_idle, Some(true));
         let env = build_envelope(Provider::Antigravity, "Stop", &parsed, 42, 7, None).unwrap();
         assert_eq!(env.event, "stop");
+    }
+
+    #[test]
+    fn portable_ipc_candidates_include_data_and_bin_parent() {
+        let portable_exe = Path::new("/opt/NotchiWin/notchi-hook");
+        let cands = resolve_ipc_candidates_with_exe(None, Some(portable_exe), |k| match k {
+            "HOME" => Some("/home/tester".to_owned()),
+            _ => None,
+        });
+        assert_eq!(cands[0], PathBuf::from("/opt/NotchiWin/data/ipc.json"));
+        assert_eq!(
+            cands[1],
+            PathBuf::from("/opt/NotchiWin/notchi-win-data/ipc.json")
+        );
+        assert!(cands.contains(&PathBuf::from(
+            "/home/tester/.local/state/notchi-win/ipc.json"
+        )));
+
+        let extracted_exe = Path::new("/opt/NotchiWin/notchi-win-data/bin/notchi-hook");
+        let cands_bin = resolve_ipc_candidates_with_exe(None, Some(extracted_exe), |_| None);
+        assert_eq!(
+            cands_bin[0],
+            PathBuf::from("/opt/NotchiWin/notchi-win-data/bin/data/ipc.json")
+        );
+        assert_eq!(
+            cands_bin[1],
+            PathBuf::from("/opt/NotchiWin/notchi-win-data/bin/notchi-win-data/ipc.json")
+        );
+        assert_eq!(
+            cands_bin[2],
+            PathBuf::from("/opt/NotchiWin/notchi-win-data/ipc.json")
+        );
+
+        let explicit = Path::new("/tmp/custom-ipc.json");
+        let cands_exp =
+            resolve_ipc_candidates_with_exe(Some(explicit), Some(portable_exe), |_| None);
+        assert_eq!(cands_exp, vec![explicit.to_path_buf()]);
     }
 }

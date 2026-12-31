@@ -6,10 +6,11 @@ pub mod plugin_templates;
 pub mod storage;
 
 pub use installer::{
-    detect_opencode_api_version, install_opencode_plugin, legacy_appdata_warning,
-    load_plugin_metadata, parse_opencode_version_output, resolve_opencode_paths,
-    resolve_opencode_paths_from, save_plugin_metadata, uninstall_opencode_plugin,
-    InstalledPluginMetadata, OpenCodeInstallError, OpenCodePaths, PluginInstallOutcome,
+    detect_opencode_api_version, install_opencode_plugin, install_opencode_plugin_with_ipc,
+    legacy_appdata_warning, load_plugin_metadata, parse_opencode_version_output,
+    render_plugin_template, resolve_opencode_paths, resolve_opencode_paths_from,
+    save_plugin_metadata, uninstall_opencode_plugin, InstalledPluginMetadata, OpenCodeInstallError,
+    OpenCodePaths, PluginInstallOutcome,
 };
 pub use parser::{
     is_streaming_delta_event, map_opencode_tool, normalize_opencode_event,

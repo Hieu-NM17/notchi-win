@@ -15,6 +15,7 @@ const PROMPT_HEAD_CHARS = 1500;
 const PROMPT_TAIL_CHARS = 500;
 const MAX_TOOL_INPUT_BYTES = 2000;
 const MAX_ERROR_BYTES = 1024;
+const CUSTOM_IPC_DISCOVERY = null;
 
 const SUBSCRIBED_EVENTS = [
   "session.created",
@@ -53,6 +54,9 @@ const seenUserMessages = new Set();
 function resolveDiscoveryPath() {
   const override = process.env.NOTCHI_IPC_DISCOVERY;
   if (override && override.trim().length > 0) return override.trim();
+  if (typeof CUSTOM_IPC_DISCOVERY === "string" && CUSTOM_IPC_DISCOVERY.trim().length > 0) {
+    return CUSTOM_IPC_DISCOVERY.trim();
+  }
   if (process.platform === "win32" && process.env.LOCALAPPDATA) {
     return path.join(process.env.LOCALAPPDATA, "NotchiWin", "ipc.json");
   }

@@ -14,7 +14,6 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
-use notchi_agents::resolve_ipc_discovery_path;
 use notchi_lyrics::Timeline;
 use notchi_protocol::{HitOutcome, MediaCommand, NotchiState};
 use notchi_ui::{build_scene_with_actions, HostEffect, SettingToggle, UiAction};
@@ -27,9 +26,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     QS_ALLINPUT, WM_QUIT,
 };
 
-use crate::config::{current_epoch_ms, AppConfig};
+use crate::config::{current_epoch_ms, resolve_effective_ipc_path, AppConfig};
 use crate::runtime::{
-    current_local_hour, default_hook_exe_path, run_install_hooks, run_test_hook, DaemonRuntime,
+    current_local_hour, resolve_or_extract_hook_exe, run_install_hooks_with_ipc, run_test_hook,
+    DaemonRuntime,
 };
 use crate::server::{IpcServer, IpcServerConfig, CHANNEL_CAPACITY};
 
@@ -52,9 +52,10 @@ impl Drop for SingletonGuard {
 }
 
 /// Runs the native Win32 desktop island message loop.
-pub fn run_gui(data_dir: PathBuf, mut config: AppConfig) -> Result<(), String> {
+pub fn run_gui(data_dir: PathBuf, mut config: AppConfig, portable: bool) -> Result<(), String> {
     let _singleton = acquire_singleton()?;
     let _ = std::fs::create_dir_all(&data_dir);
+    let ipc_path = resolve_effective_ipc_path(&data_dir, portable);
 
     let (win_tx, win_rx) = mpsc::channel::<WindowEvent>();
     let mut windows = OverlayWindows::create(&config.ui.monitor, win_tx)?;
@@ -90,10 +91,9 @@ pub fn run_gui(data_dir: PathBuf, mut config: AppConfig) -> Result<(), String> {
     // Strictly disable loopback HTTP IPC when both integrations are disabled (ADR-002).
     let (ipc_tx, ipc_rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
     let mut ipc_server = if config.ipc_needed() {
-        let ipc_path = resolve_ipc_discovery_path().unwrap_or_else(|| data_dir.join("ipc.json"));
         match IpcServer::start(
             IpcServerConfig {
-                ipc_file: ipc_path,
+                ipc_file: ipc_path.clone(),
                 antigravity_enabled: config.antigravity_enabled,
                 opencode_enabled: config.opencode_enabled,
                 allow_debug_routes: false, // Never expose debug routes in GUI mode!
@@ -215,7 +215,14 @@ pub fn run_gui(data_dir: PathBuf, mut config: AppConfig) -> Result<(), String> {
                                     }
                                 }
                                 let effects = runtime.apply_ui_action(action);
-                                dispatch_win32_effects(&effects, &runtime, &mut config, &windows);
+                                dispatch_win32_effects(
+                                    &effects,
+                                    &runtime,
+                                    &mut config,
+                                    &windows,
+                                    portable,
+                                    &ipc_path,
+                                );
                                 dirty = true;
                             }
                         }
@@ -298,8 +305,10 @@ pub fn run_gui(data_dir: PathBuf, mut config: AppConfig) -> Result<(), String> {
                                 dirty = true;
                             }
                             TrayCommand::InstallHooks => {
-                                let _ = run_install_hooks(
-                                    &default_hook_exe_path(),
+                                let hook_exe = resolve_or_extract_hook_exe(&data_dir);
+                                let custom_ipc = portable.then_some(ipc_path.as_path());
+                                let _ = run_install_hooks_with_ipc(
+                                    &hook_exe,
                                     None,
                                     Some(&data_dir),
                                     None,
@@ -308,20 +317,24 @@ pub fn run_gui(data_dir: PathBuf, mut config: AppConfig) -> Result<(), String> {
                                     false,
                                     false,
                                     false,
+                                    custom_ipc,
                                 );
                             }
                             TrayCommand::TestHook => {
-                                let _ = run_test_hook(&default_hook_exe_path(), None, false);
+                                let hook_exe = resolve_or_extract_hook_exe(&data_dir);
+                                let _ = run_test_hook(&hook_exe, Some(&ipc_path), false);
                             }
                             TrayCommand::ToggleAutostart => {
                                 let _ = runtime.apply_ui_action(UiAction::ToggleSetting(
                                     SettingToggle::Autostart,
                                 ));
-                                if let Ok(exe) = std::env::current_exe() {
-                                    let _ = set_autostart(
-                                        runtime.app_state.settings.autostart_enabled,
-                                        &exe,
+                                let enabled = runtime.app_state.settings.autostart_enabled;
+                                if portable && enabled {
+                                    tracing::warn!(
+                                        "skipping HKCU Run autostart registration in portable mode"
                                     );
+                                } else if let Ok(exe) = std::env::current_exe() {
+                                    let _ = set_autostart(enabled, &exe);
                                 }
                             }
                             TrayCommand::Quit => {
@@ -475,6 +488,8 @@ fn dispatch_win32_effects(
     runtime: &DaemonRuntime,
     config: &mut AppConfig,
     windows: &OverlayWindows,
+    portable: bool,
+    ipc_path: &std::path::Path,
 ) {
     let _ = windows;
     for eff in effects {
@@ -492,13 +507,16 @@ fn dispatch_win32_effects(
             }
             HostEffect::PlaySound(kind) => play_chime(kind),
             HostEffect::SetAutostart(enabled) => {
-                if let Ok(exe) = std::env::current_exe() {
+                if portable && *enabled {
+                    tracing::warn!("skipping HKCU Run autostart registration in portable mode");
+                } else if let Ok(exe) = std::env::current_exe() {
                     let _ = set_autostart(*enabled, &exe);
                 }
             }
             HostEffect::InstallAntigravityHooks => {
-                let _ = run_install_hooks(
-                    &default_hook_exe_path(),
+                let hook_exe = resolve_or_extract_hook_exe(&runtime.data_dir);
+                let _ = run_install_hooks_with_ipc(
+                    &hook_exe,
                     None,
                     Some(&runtime.data_dir),
                     None,
@@ -507,6 +525,7 @@ fn dispatch_win32_effects(
                     false,
                     true,
                     false,
+                    None,
                 );
             }
             HostEffect::UninstallAntigravityHooks => {
@@ -514,8 +533,10 @@ fn dispatch_win32_effects(
                     crate::runtime::run_uninstall_hooks(None, Some(&runtime.data_dir), None, false);
             }
             HostEffect::InstallOpenCodePlugin(mode) => {
-                let _ = run_install_hooks(
-                    &default_hook_exe_path(),
+                let hook_exe = resolve_or_extract_hook_exe(&runtime.data_dir);
+                let custom_ipc = portable.then_some(ipc_path);
+                let _ = run_install_hooks_with_ipc(
+                    &hook_exe,
                     None,
                     Some(&runtime.data_dir),
                     None,
@@ -524,10 +545,12 @@ fn dispatch_win32_effects(
                     true,
                     false,
                     false,
+                    custom_ipc,
                 );
             }
             HostEffect::TestHook => {
-                let _ = run_test_hook(&default_hook_exe_path(), None, false);
+                let hook_exe = resolve_or_extract_hook_exe(&runtime.data_dir);
+                let _ = run_test_hook(&hook_exe, Some(ipc_path), false);
             }
             HostEffect::MediaCommand(cmd) => {
                 if matches!(
@@ -539,6 +562,7 @@ fn dispatch_win32_effects(
             }
             HostEffect::PersistSettings => {
                 config.ui = runtime.app_state.settings.clone();
+                let _ = config.save_to_dir(&runtime.data_dir);
             }
             _ => {}
         }

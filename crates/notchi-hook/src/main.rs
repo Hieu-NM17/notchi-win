@@ -201,8 +201,12 @@ fn run_hook(cli: &CliArgs, stdin_bytes: &[u8], truncated: bool) -> &'static str 
         }
     }
 
-    let candidates =
-        hook::resolve_ipc_candidates_from(cli.ipc_file.as_deref(), |key| std::env::var(key).ok());
+    let current_exe = std::env::current_exe().ok();
+    let candidates = hook::resolve_ipc_candidates_with_exe(
+        cli.ipc_file.as_deref(),
+        current_exe.as_deref(),
+        |key| std::env::var(key).ok(),
+    );
     let (ipc_path, discovery) = match hook::load_ipc_discovery(&candidates) {
         Ok(found) => found,
         Err(reason) => {

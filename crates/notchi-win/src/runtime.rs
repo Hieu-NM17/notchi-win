@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 
 use notchi_agents::{
     check_antigravity_health, collect_usage_from_db, detect_opencode_api_version,
-    install_antigravity_hooks, install_opencode_plugin, legacy_appdata_warning, read_ipc_discovery,
-    resolve_antigravity_paths_from, resolve_ipc_discovery_path, resolve_opencode_paths_from,
-    resolve_opencode_storage_paths, uninstall_antigravity_hooks, uninstall_opencode_plugin,
-    AntigravityHealth, AntigravityPaths, HookPlatform, OpenCodeDbSource, OpenCodePaths,
-    TranscriptTailer,
+    install_antigravity_hooks, install_opencode_plugin_with_ipc, legacy_appdata_warning,
+    read_ipc_discovery, resolve_antigravity_paths_from, resolve_ipc_discovery_path,
+    resolve_opencode_paths_from, resolve_opencode_storage_paths, uninstall_antigravity_hooks,
+    uninstall_opencode_plugin, AntigravityHealth, AntigravityPaths, HookPlatform, OpenCodeDbSource,
+    OpenCodePaths, TranscriptTailer,
 };
 use notchi_lyrics::{
     DiskCacheStore, HttpBytesResponse, HttpError, HttpRequestOptions, HttpResponse, HttpTransport,
@@ -808,6 +808,53 @@ pub fn default_hook_exe_path() -> PathBuf {
     PathBuf::from(exe_name)
 }
 
+#[cfg(has_embedded_hook)]
+const EMBEDDED_HOOK_BYTES: &[u8] = include_bytes!(env!("NOTCHI_EMBEDDED_HOOK_FILE"));
+
+/// Locates sibling `notchi-hook(.exe)`, or in portable builds with an embedded hook
+/// extracts it atomically into `<data_dir>/bin/notchi-hook(.exe)`.
+#[must_use]
+pub fn resolve_or_extract_hook_exe(data_dir: &Path) -> PathBuf {
+    let exe_name = if cfg!(windows) {
+        "notchi-hook.exe"
+    } else {
+        "notchi-hook"
+    };
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(parent) = cur.parent() {
+            let sibling = parent.join(exe_name);
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    #[cfg(has_embedded_hook)]
+    {
+        let target = data_dir.join("bin").join(exe_name);
+        let needs_write = match std::fs::read(&target) {
+            Ok(existing) => existing != EMBEDDED_HOOK_BYTES,
+            Err(_) => true,
+        };
+        if needs_write {
+            if let Err(err) = write_atomic_file(&target, EMBEDDED_HOOK_BYTES) {
+                tracing::warn!(%err, path = %target.display(), "failed extracting embedded notchi-hook");
+                return default_hook_exe_path();
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        return target;
+    }
+    #[cfg(not(has_embedded_hook))]
+    {
+        let _ = data_dir;
+        default_hook_exe_path()
+    }
+}
+
 /// JSON summary emitted by `install-hooks`.
 #[derive(Debug, Serialize)]
 pub struct InstallHooksReport {
@@ -815,9 +862,10 @@ pub struct InstallHooksReport {
     pub opencode: Option<serde_json::Value>,
 }
 
-/// Installs Antigravity hooks and/or OpenCode plugin hermetically.
+/// Installs Antigravity hooks and/or OpenCode plugin hermetically with an optional baked-in
+/// `custom_ipc_path` for portable installs.
 #[allow(clippy::too_many_arguments)]
-pub fn run_install_hooks(
+pub fn run_install_hooks_with_ipc(
     hook_exe: &Path,
     home_override: Option<&Path>,
     data_dir_override: Option<&Path>,
@@ -827,6 +875,7 @@ pub fn run_install_hooks(
     skip_antigravity: bool,
     skip_opencode: bool,
     force: bool,
+    custom_ipc_path: Option<&Path>,
 ) -> Result<InstallHooksReport, String> {
     let antigravity = if skip_antigravity {
         None
@@ -870,13 +919,15 @@ pub fn run_install_hooks(
             db.as_ref()
                 .map(|d| d as &dyn notchi_agents::OpenCodeDbSource),
         );
-        let outcome = install_opencode_plugin(&paths, version, force).map_err(|e| e.to_string())?;
+        let outcome = install_opencode_plugin_with_ipc(&paths, version, force, custom_ipc_path)
+            .map_err(|e| e.to_string())?;
         Some(serde_json::json!({
             "outcome": format!("{outcome:?}"),
             "plugin_path": paths.plugin_path,
             "metadata_path": paths.metadata_path,
             "api_version": version.to_string(),
             "legacy_appdata_warning": legacy_appdata_warning(&paths),
+            "custom_ipc_path": custom_ipc_path,
         }))
     };
 

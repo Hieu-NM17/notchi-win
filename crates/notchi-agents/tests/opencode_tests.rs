@@ -811,3 +811,54 @@ fn legacy_appdata_warning_reports_existing_dir_without_writing() {
     install_opencode_plugin(&paths, OpenCodeApiVersion::V2, false).unwrap();
     assert!(!appdata_plugins.join("notchi-win.js").exists());
 }
+
+#[test]
+fn portable_custom_ipc_plugin_installs_passes_node_check_and_uninstalls() {
+    let tmp = TempDir::new("portable-ipc");
+    let vars: HashMap<&str, String> = HashMap::from([(
+        "OPENCODE_CONFIG_DIR",
+        tmp.path().join("cfg").to_string_lossy().into_owned(),
+    )]);
+    let paths = resolve_opencode_paths_from(|k| vars.get(k).cloned()).unwrap();
+    let custom_ipc = tmp.path().join("portable-data").join("ipc.json");
+
+    let out = notchi_agents::install_opencode_plugin_with_ipc(
+        &paths,
+        OpenCodeApiVersion::V2,
+        false,
+        Some(&custom_ipc),
+    )
+    .unwrap();
+    let sha = match out {
+        PluginInstallOutcome::Installed { sha256, .. } => sha256,
+        other => panic!("expected Installed, got {other:?}"),
+    };
+    let rendered = fs::read_to_string(&paths.plugin_path).unwrap();
+    let expected_lit = serde_json::to_string(&custom_ipc.to_string_lossy().into_owned()).unwrap();
+    assert!(rendered.contains(&format!("const CUSTOM_IPC_DISCOVERY = {expected_lit};")));
+    assert_eq!(
+        load_plugin_metadata(&paths.metadata_path)
+            .unwrap()
+            .unwrap()
+            .sha256,
+        sha
+    );
+
+    if node_available() {
+        let check = Command::new("node")
+            .arg("--check")
+            .arg(&paths.plugin_path)
+            .output()
+            .unwrap();
+        assert!(
+            check.status.success(),
+            "node --check failed for portable plugin: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+
+    assert!(matches!(
+        uninstall_opencode_plugin(&paths, false).unwrap(),
+        PluginInstallOutcome::Removed { .. }
+    ));
+}

@@ -132,6 +132,102 @@ where
     std::env::temp_dir().join("notchi-win")
 }
 
+/// Marker filenames enabling portable mode when placed beside `notchi-win.exe`.
+pub const PORTABLE_MARKERS: [&str; 2] = ["portable.mode", "portable.txt"];
+
+/// Returns `true` when running in portable mode (CLI flag, Cargo `portable` feature,
+/// `NOTCHI_PORTABLE=1|true`, or marker file beside the executable).
+#[must_use]
+pub fn is_portable_mode(cli_portable: bool) -> bool {
+    let env_val = std::env::var("NOTCHI_PORTABLE").ok();
+    let exe_path = std::env::current_exe().ok();
+    is_portable_mode_from(
+        cli_portable,
+        cfg!(feature = "portable"),
+        env_val.as_deref(),
+        exe_path.as_deref(),
+    )
+}
+
+/// Pure testable helper deciding whether portable mode is active.
+#[must_use]
+pub fn is_portable_mode_from(
+    cli_portable: bool,
+    feature_portable: bool,
+    env_portable: Option<&str>,
+    exe_path: Option<&Path>,
+) -> bool {
+    if cli_portable || feature_portable {
+        return true;
+    }
+    if let Some(val) = env_portable {
+        let lower = val.trim().to_ascii_lowercase();
+        if lower == "1" || lower == "true" {
+            return true;
+        }
+    }
+    if let Some(dir) = exe_path.and_then(Path::parent) {
+        if PORTABLE_MARKERS.iter().any(|m| dir.join(m).is_file()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves the portable data directory relative to `exe_path`.
+///
+/// Uses `<exe_dir>/data` when a portable marker or existing `data/settings.json` is present
+/// (portable `.zip` folder layout), and `<exe_dir>/notchi-win-data` for standalone single-file
+/// `*-portable.exe` runs.
+#[must_use]
+pub fn resolve_portable_data_dir(exe_path: &Path) -> PathBuf {
+    let dir = exe_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let has_marker = PORTABLE_MARKERS.iter().any(|m| dir.join(m).is_file());
+    if has_marker || dir.join("data").join(SETTINGS_FILENAME).is_file() {
+        dir.join("data")
+    } else {
+        dir.join("notchi-win-data")
+    }
+}
+
+/// Resolves `(data_dir, is_portable)` honoring `NOTCHI_WIN_DATA_DIR`, portable mode,
+/// and standard `%LOCALAPPDATA%` / XDG paths.
+#[must_use]
+pub fn resolve_effective_data_dir(cli_portable: bool) -> (PathBuf, bool) {
+    let portable = is_portable_mode(cli_portable);
+    if let Ok(override_dir) = std::env::var("NOTCHI_WIN_DATA_DIR") {
+        if !override_dir.trim().is_empty() {
+            return (PathBuf::from(override_dir), portable);
+        }
+    }
+    if portable {
+        let dir = std::env::current_exe()
+            .ok()
+            .map(|p| resolve_portable_data_dir(&p))
+            .unwrap_or_else(resolve_data_dir);
+        return (dir, true);
+    }
+    (resolve_data_dir(), false)
+}
+
+/// Resolves the effective `ipc.json` path honoring `NOTCHI_IPC_DISCOVERY`,
+/// portable mode (`<data_dir>/ipc.json`), and standard platform locations.
+#[must_use]
+pub fn resolve_effective_ipc_path(data_dir: &Path, portable: bool) -> PathBuf {
+    if let Ok(override_ipc) = std::env::var("NOTCHI_IPC_DISCOVERY") {
+        if !override_ipc.trim().is_empty() {
+            return PathBuf::from(override_ipc);
+        }
+    }
+    if portable {
+        return data_dir.join("ipc.json");
+    }
+    notchi_agents::resolve_ipc_discovery_path().unwrap_or_else(|| data_dir.join("ipc.json"))
+}
+
 /// Resolves the default lyrics cache directory under `data_dir`.
 #[must_use]
 pub fn lyrics_cache_dir(data_dir: &Path) -> PathBuf {
@@ -215,6 +311,7 @@ pub fn enforce_emotion_consent(settings: &mut NotchSettings, confirmed_consent: 
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -252,5 +349,46 @@ mod tests {
             _ => None,
         });
         assert_eq!(dir, PathBuf::from("/tmp/override-notchi"));
+    }
+
+    #[test]
+    fn portable_detection_and_data_dir_layouts() {
+        let base = std::env::temp_dir().join(format!("notchi-cfg-port-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let zip_dir = base.join("zip-bundle");
+        let single_dir = base.join("single-exe");
+        fs::create_dir_all(&zip_dir).unwrap();
+        fs::create_dir_all(&single_dir).unwrap();
+
+        let zip_exe = zip_dir.join("notchi-win.exe");
+        let single_exe = single_dir.join("notchi-win-portable.exe");
+
+        assert!(!is_portable_mode_from(false, false, None, Some(&zip_exe)));
+        assert!(is_portable_mode_from(true, false, None, Some(&zip_exe)));
+        assert!(is_portable_mode_from(false, true, None, Some(&zip_exe)));
+        assert!(is_portable_mode_from(
+            false,
+            false,
+            Some("true"),
+            Some(&zip_exe)
+        ));
+        assert_eq!(
+            resolve_portable_data_dir(&single_exe),
+            single_dir.join("notchi-win-data")
+        );
+
+        fs::write(zip_dir.join("portable.mode"), b"").unwrap();
+        assert!(is_portable_mode_from(false, false, None, Some(&zip_exe)));
+        assert_eq!(resolve_portable_data_dir(&zip_exe), zip_dir.join("data"));
+
+        let data_dir = zip_dir.join("data");
+        if std::env::var_os("NOTCHI_IPC_DISCOVERY").is_none() {
+            assert_eq!(
+                resolve_effective_ipc_path(&data_dir, true),
+                data_dir.join("ipc.json")
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

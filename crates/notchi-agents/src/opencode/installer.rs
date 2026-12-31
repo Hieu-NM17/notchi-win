@@ -267,6 +267,22 @@ fn run_opencode_version_probe(timeout: Duration) -> Option<OpenCodeApiVersion> {
     }
 }
 
+/// Renders the OpenCode plugin template for `api_version`, optionally baking in
+/// a custom `ipc.json` discovery path (used by portable mode installs).
+pub fn render_plugin_template(
+    api_version: OpenCodeApiVersion,
+    custom_ipc_path: Option<&Path>,
+) -> String {
+    let base = plugin_template_for_version(api_version);
+    let Some(ipc_path) = custom_ipc_path else {
+        return base.to_string();
+    };
+    let encoded = serde_json::to_string(&ipc_path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "null".to_string());
+    let replacement = format!("const CUSTOM_IPC_DISCOVERY = {encoded};");
+    base.replacen("const CUSTOM_IPC_DISCOVERY = null;", &replacement, 1)
+}
+
 /// Installs the OpenCode plugin matching `requested_version` (`Unknown` defaults to `V2`).
 ///
 /// Guarantees:
@@ -280,8 +296,18 @@ pub fn install_opencode_plugin(
     requested_version: OpenCodeApiVersion,
     force: bool,
 ) -> Result<PluginInstallOutcome, OpenCodeInstallError> {
+    install_opencode_plugin_with_ipc(paths, requested_version, force, None)
+}
+
+/// Installs the OpenCode plugin with an optional baked-in `custom_ipc_path` for portable setups.
+pub fn install_opencode_plugin_with_ipc(
+    paths: &OpenCodePaths,
+    requested_version: OpenCodeApiVersion,
+    force: bool,
+    custom_ipc_path: Option<&Path>,
+) -> Result<PluginInstallOutcome, OpenCodeInstallError> {
     let api_version = effective_api_version(requested_version);
-    let template = plugin_template_for_version(api_version);
+    let template = render_plugin_template(api_version, custom_ipc_path);
     let desired_bytes = template.as_bytes();
     let desired_sha = sha256_hex(desired_bytes);
 

@@ -10,6 +10,10 @@ build = "build.rs"
 name = "notchi-win"
 path = "src/main.rs"
 
+[features]
+default = []
+portable = []
+
 [dependencies]
 notchi-protocol.workspace = true
 notchi-agents.workspace = true

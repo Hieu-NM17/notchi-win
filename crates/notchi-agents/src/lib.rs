@@ -31,15 +31,15 @@ pub use ipc::{
 };
 pub use opencode::{
     collect_usage_from_db, detect_opencode_api_version, effective_api_version,
-    install_opencode_plugin, is_streaming_delta_event, legacy_appdata_warning,
-    load_plugin_metadata, map_opencode_tool, normalize_opencode_event,
+    install_opencode_plugin, install_opencode_plugin_with_ipc, is_streaming_delta_event,
+    legacy_appdata_warning, load_plugin_metadata, map_opencode_tool, normalize_opencode_event,
     parse_opencode_version_output, parse_v1_message_row, parse_v2_message_row,
-    plugin_template_for_version, resolve_opencode_paths, resolve_opencode_paths_from,
-    resolve_opencode_storage_paths, resolve_opencode_storage_paths_from, save_plugin_metadata,
-    scan_legacy_storage_dir, should_clear_stale_permissions, uninstall_opencode_plugin,
-    InstalledPluginMetadata, OpenCodeDbSource, OpenCodeInstallError, OpenCodePaths,
-    PluginInstallOutcome, RawDbMessage, StorageError, OPENCODE_PLUGIN_FILENAME,
-    OPENCODE_PLUGIN_V1_JS, OPENCODE_PLUGIN_V2_JS,
+    plugin_template_for_version, render_plugin_template, resolve_opencode_paths,
+    resolve_opencode_paths_from, resolve_opencode_storage_paths,
+    resolve_opencode_storage_paths_from, save_plugin_metadata, scan_legacy_storage_dir,
+    should_clear_stale_permissions, uninstall_opencode_plugin, InstalledPluginMetadata,
+    OpenCodeDbSource, OpenCodeInstallError, OpenCodePaths, PluginInstallOutcome, RawDbMessage,
+    StorageError, OPENCODE_PLUGIN_FILENAME, OPENCODE_PLUGIN_V1_JS, OPENCODE_PLUGIN_V2_JS,
 };
 
 /// Crate protocol compatibility marker.

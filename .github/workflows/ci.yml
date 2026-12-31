@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install MinGW-w64 (win32 thread model) & binutils
         run: |
@@ -36,7 +36,7 @@ jobs:
           targets: x86_64-pc-windows-gnu
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: "22"
 
@@ -46,11 +46,11 @@ jobs:
       - name: Gate 0 — cargo fmt check
         run: cargo fmt --all -- --check
 
-      - name: Gate 1 — Clippy (Linux host)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Gate 1 — Clippy (Linux host, all features)
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
-      - name: Gate 1 — Clippy (x86_64-pc-windows-gnu)
-        run: cargo clippy --workspace --target x86_64-pc-windows-gnu --locked -- -D warnings
+      - name: Gate 1 — Clippy (x86_64-pc-windows-gnu, all features)
+        run: cargo clippy --workspace --all-features --target x86_64-pc-windows-gnu --locked -- -D warnings
 
       - name: Gate 2 — Build notchi-hook & run workspace unit/integration tests
         run: |
@@ -92,21 +92,22 @@ jobs:
           done
           echo "PASS: zero banned crates present."
 
-      - name: Validate scripts/check_pe.sh syntax
+      - name: Validate shell scripts syntax
         run: |
           bash -n scripts/check_pe.sh
-          chmod +x scripts/check_pe.sh
+          bash -n scripts/bump-version.sh
+          chmod +x scripts/check_pe.sh scripts/bump-version.sh
 
-      - name: Release cross-build (x86_64-pc-windows-gnu)
+      - name: Release cross-build (x86_64-pc-windows-gnu, standard)
         run: cargo build --workspace --release --target x86_64-pc-windows-gnu --locked
 
-      - name: Gate 4 — PE32+ & System32 DLL audit
+      - name: Gate 4 — PE32+ & System32 DLL audit (standard)
         run: |
           ./scripts/check_pe.sh \
             target/x86_64-pc-windows-gnu/release/notchi-win.exe \
             target/x86_64-pc-windows-gnu/release/notchi-hook.exe
 
-      - name: Stage Windows GNU release bundle & SHA256SUMS
+      - name: Stage Windows GNU standard bundle & SHA256SUMS
         run: |
           mkdir -p dist/windows-gnu-x64
           cp target/x86_64-pc-windows-gnu/release/notchi-win.exe dist/windows-gnu-x64/
@@ -115,8 +116,18 @@ jobs:
           (cd dist/windows-gnu-x64 && sha256sum notchi-win.exe notchi-hook.exe > SHA256SUMS.txt)
           cat dist/windows-gnu-x64/SHA256SUMS.txt
 
+      - name: Release cross-build (x86_64-pc-windows-gnu, portable with embedded hook)
+        run: |
+          HOOK_COPY="${RUNNER_TEMP}/notchi-hook-x64-gnu.exe"
+          cp target/x86_64-pc-windows-gnu/release/notchi-hook.exe "$HOOK_COPY"
+          NOTCHI_EMBEDDED_HOOK_PATH="$HOOK_COPY" \
+            cargo build -p notchi-win --release --features portable --target x86_64-pc-windows-gnu --locked
+          ./scripts/check_pe.sh \
+            target/x86_64-pc-windows-gnu/release/notchi-win.exe \
+            target/x86_64-pc-windows-gnu/release/notchi-hook.exe
+
       - name: Upload x86_64-pc-windows-gnu artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: notchi-win-x86_64-pc-windows-gnu
           path: dist/windows-gnu-x64/
@@ -136,7 +147,7 @@ jobs:
             run_tests: false
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Rust stable (${{ matrix.target }})
         uses: dtolnay/rust-toolchain@stable
@@ -149,25 +160,27 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Check PowerShell installer syntax
+      - name: Check PowerShell scripts syntax
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: pwsh
         run: |
-          $tokens = $null
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path 'scripts/install-windows.ps1').Path,
-            [ref]$tokens,
-            [ref]$errors
-          ) | Out-Null
-          if ($errors -and $errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Error $_.ToString() }
-            exit 1
+          foreach ($script in @('scripts/install-windows.ps1', 'scripts/portable-hooks.ps1')) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $script).Path,
+              [ref]$tokens,
+              [ref]$errors
+            ) | Out-Null
+            if ($errors -and $errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$script: $($_.ToString())" }
+              exit 1
+            }
+            Write-Host "$script syntax check passed."
           }
-          Write-Host "scripts/install-windows.ps1 syntax check passed."
 
-      - name: Clippy (${{ matrix.target }})
-        run: cargo clippy --workspace --target ${{ matrix.target }} --locked -- -D warnings
+      - name: Clippy (${{ matrix.target }}, all features)
+        run: cargo clippy --workspace --all-features --target ${{ matrix.target }} --locked -- -D warnings
 
       - name: Native Windows tests (${{ matrix.target }})
         if: matrix.run_tests
@@ -198,7 +211,7 @@ jobs:
           Get-Content "$outDir/SHA256SUMS.txt"
 
       - name: Upload ${{ matrix.target }} artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: notchi-win-${{ matrix.target }}
           path: dist/windows-${{ matrix.artifact_suffix }}/

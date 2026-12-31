@@ -46,7 +46,7 @@ jobs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Resolve version, verify .rc metadata, and check existing release
         id: meta
@@ -144,7 +144,7 @@ jobs:
             run_tests: false
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Rust stable (${{ matrix.target }})
         uses: dtolnay/rust-toolchain@stable
@@ -157,8 +157,8 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Clippy (${{ matrix.target }})
-        run: cargo clippy --workspace --target ${{ matrix.target }} --locked -- -D warnings
+      - name: Clippy (${{ matrix.target }}, all features)
+        run: cargo clippy --workspace --all-features --target ${{ matrix.target }} --locked -- -D warnings
 
       - name: Build notchi-hook & run Windows tests (${{ matrix.target }})
         if: matrix.run_tests
@@ -166,17 +166,17 @@ jobs:
           cargo build -p notchi-hook --target ${{ matrix.target }} --locked
           cargo test --workspace --target ${{ matrix.target }} --locked
 
-      - name: Build release binaries (${{ matrix.target }})
+      - name: Build standard release binaries (${{ matrix.target }})
         run: cargo build --workspace --release --target ${{ matrix.target }} --locked
 
-      - name: Package ${{ matrix.arch }} release archive
+      - name: Package standard ${{ matrix.arch }} release archive
         shell: pwsh
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
         run: |
-          $stageDir = "stage"
+          $stageDir = "stage-standard"
           $distDir = "dist"
           if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
           New-Item -ItemType Directory -Path $stageDir, $distDir -Force | Out-Null
@@ -198,11 +198,51 @@ jobs:
           Compress-Archive -Path "$stageDir/*" -DestinationPath "$distDir/$zipName" -Force
           Write-Host "Packaged $distDir/$zipName (notchi-win.exe=$winSize B, notchi-hook.exe=$hookSize B)"
 
-      - name: Upload ${{ matrix.arch }} release zip artifact
-        uses: actions/upload-artifact@v4
+      - name: Build & package portable ${{ matrix.arch }} (zip + single-file exe)
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $hookCopy = Join-Path $env:RUNNER_TEMP "notchi-hook-$env:ARCH.exe"
+          Copy-Item "target/$env:TARGET/release/notchi-hook.exe" $hookCopy -Force
+
+          $env:NOTCHI_EMBEDDED_HOOK_PATH = $hookCopy
+          cargo build -p notchi-win --release --features portable --target $env:TARGET --locked
+          if ($LASTEXITCODE -ne 0) { throw "portable build failed with exit code $LASTEXITCODE" }
+
+          $portWinExe = "target/$env:TARGET/release/notchi-win.exe"
+          $portWinSize = (Get-Item $portWinExe).Length
+          if ($portWinSize -ge 12MB) { throw "portable notchi-win.exe size $portWinSize exceeds 12 MiB" }
+
+          $distDir = "dist"
+          $singleExe = "$distDir/notchi-win-$env:TAG-windows-$env:ARCH-portable.exe"
+          Copy-Item $portWinExe $singleExe -Force
+
+          $stagePort = "stage-portable"
+          if (Test-Path $stagePort) { Remove-Item -Recurse -Force $stagePort }
+          New-Item -ItemType Directory -Path $stagePort -Force | Out-Null
+          Copy-Item $portWinExe -Destination "$stagePort/notchi-win.exe"
+          Copy-Item $hookCopy -Destination "$stagePort/notchi-hook.exe"
+          New-Item -ItemType File -Path "$stagePort/portable.mode" -Force | Out-Null
+          Copy-Item 'scripts/portable-hooks.ps1', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md' -Destination $stagePort
+
+          $winHash = (Get-FileHash -Algorithm SHA256 "$stagePort/notchi-win.exe").Hash.ToLowerInvariant()
+          $hookHash = (Get-FileHash -Algorithm SHA256 "$stagePort/notchi-hook.exe").Hash.ToLowerInvariant()
+          @("$winHash  notchi-win.exe", "$hookHash  notchi-hook.exe") | Set-Content -Encoding ascii "$stagePort/SHA256SUMS.txt"
+
+          $portZip = "$distDir/notchi-win-$env:TAG-windows-$env:ARCH-portable.zip"
+          Compress-Archive -Path "$stagePort/*" -DestinationPath $portZip -Force
+          Write-Host "Packaged $portZip and $singleExe (portable exe=$portWinSize B)"
+
+      - name: Upload ${{ matrix.arch }} release artifacts
+        uses: actions/upload-artifact@v6
         with:
-          name: release-zip-${{ matrix.arch }}
-          path: dist/notchi-win-*.zip
+          name: release-assets-${{ matrix.arch }}
+          path: |
+            dist/notchi-win-*.zip
+            dist/notchi-win-*-portable.exe
           if-no-files-found: error
 
   build-linux-mingw:
@@ -212,7 +252,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install MinGW-w64 (win32 thread model), binutils & zip
         run: |
@@ -229,7 +269,7 @@ jobs:
           targets: x86_64-pc-windows-gnu
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: "22"
 
@@ -241,10 +281,10 @@ jobs:
       - name: Gate 0 — cargo fmt check
         run: cargo fmt --all -- --check
 
-      - name: Gate 1 — Clippy (Linux & Windows GNU)
+      - name: Gate 1 — Clippy (Linux & Windows GNU, all features)
         run: |
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo clippy --workspace --target x86_64-pc-windows-gnu --locked -- -D warnings
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo clippy --workspace --all-features --target x86_64-pc-windows-gnu --locked -- -D warnings
 
       - name: Gate 2 — Build notchi-hook & run workspace tests
         run: |
@@ -266,33 +306,53 @@ jobs:
             fi
           done
 
-      - name: Build release binaries (x86_64-pc-windows-gnu)
+      - name: Build standard release binaries (x86_64-pc-windows-gnu)
         run: cargo build --workspace --release --target x86_64-pc-windows-gnu --locked
 
-      - name: Gate 4 — PE32+ & System32 DLL audit
+      - name: Gate 4 — PE32+ & System32 DLL audit (standard)
         run: |
           chmod +x scripts/check_pe.sh
           ./scripts/check_pe.sh \
             target/x86_64-pc-windows-gnu/release/notchi-win.exe \
             target/x86_64-pc-windows-gnu/release/notchi-hook.exe
 
-      - name: Package x64-gnu release archive
+      - name: Package standard x64-gnu release archive
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          rm -rf stage dist
-          mkdir -p stage dist
-          cp target/x86_64-pc-windows-gnu/release/notchi-win.exe stage/
-          cp target/x86_64-pc-windows-gnu/release/notchi-hook.exe stage/
-          cp scripts/install-windows.ps1 README.md LICENSE THIRD_PARTY_NOTICES.md stage/
-          (cd stage && sha256sum notchi-win.exe notchi-hook.exe > SHA256SUMS.txt)
-          (cd stage && zip -9 -r "../dist/notchi-win-${TAG}-windows-x64-gnu.zip" .)
+          rm -rf stage-standard dist
+          mkdir -p stage-standard dist
+          cp target/x86_64-pc-windows-gnu/release/notchi-win.exe stage-standard/
+          cp target/x86_64-pc-windows-gnu/release/notchi-hook.exe stage-standard/
+          cp scripts/install-windows.ps1 README.md LICENSE THIRD_PARTY_NOTICES.md stage-standard/
+          (cd stage-standard && sha256sum notchi-win.exe notchi-hook.exe > SHA256SUMS.txt)
+          (cd stage-standard && zip -9 -r "../dist/notchi-win-${TAG}-windows-x64-gnu.zip" .)
+
+      - name: Build, audit & package portable x64-gnu release archive
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          HOOK_COPY="${RUNNER_TEMP}/notchi-hook-x64-gnu.exe"
+          cp target/x86_64-pc-windows-gnu/release/notchi-hook.exe "$HOOK_COPY"
+          NOTCHI_EMBEDDED_HOOK_PATH="$HOOK_COPY" \
+            cargo build -p notchi-win --release --features portable --target x86_64-pc-windows-gnu --locked
+          ./scripts/check_pe.sh \
+            target/x86_64-pc-windows-gnu/release/notchi-win.exe \
+            target/x86_64-pc-windows-gnu/release/notchi-hook.exe
+          rm -rf stage-portable
+          mkdir -p stage-portable
+          cp target/x86_64-pc-windows-gnu/release/notchi-win.exe stage-portable/notchi-win.exe
+          cp "$HOOK_COPY" stage-portable/notchi-hook.exe
+          touch stage-portable/portable.mode
+          cp scripts/portable-hooks.ps1 README.md LICENSE THIRD_PARTY_NOTICES.md stage-portable/
+          (cd stage-portable && sha256sum notchi-win.exe notchi-hook.exe > SHA256SUMS.txt)
+          (cd stage-portable && zip -9 -r "../dist/notchi-win-${TAG}-windows-x64-gnu-portable.zip" .)
           ls -lh dist/
 
-      - name: Upload x64-gnu release zip artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload x64-gnu release artifacts
+        uses: actions/upload-artifact@v6
         with:
-          name: release-zip-x64-gnu
+          name: release-assets-x64-gnu
           path: dist/notchi-win-*.zip
           if-no-files-found: error
 
@@ -305,50 +365,61 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Download release zip artifacts
-        uses: actions/download-artifact@v4
+      - name: Download release artifacts
+        uses: actions/download-artifact@v7
         with:
           path: release-assets
-          pattern: release-zip-*
+          pattern: release-assets-*
           merge-multiple: true
 
-      - name: Verify archives & generate SHA256SUMS.txt + release notes
+      - name: Verify all 8 archives/binaries & generate SHA256SUMS.txt + release notes
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
-          for suffix in x64 arm64 x64-gnu; do
-            f="release-assets/notchi-win-${TAG}-windows-${suffix}.zip"
-            if [[ ! -f "$f" ]]; then
-              echo "FAIL: missing expected release archive: $f" >&2
+          EXPECTED=(
+            "notchi-win-${TAG}-windows-x64.zip"
+            "notchi-win-${TAG}-windows-x64-portable.zip"
+            "notchi-win-${TAG}-windows-x64-portable.exe"
+            "notchi-win-${TAG}-windows-arm64.zip"
+            "notchi-win-${TAG}-windows-arm64-portable.zip"
+            "notchi-win-${TAG}-windows-arm64-portable.exe"
+            "notchi-win-${TAG}-windows-x64-gnu.zip"
+            "notchi-win-${TAG}-windows-x64-gnu-portable.zip"
+          )
+          for name in "${EXPECTED[@]}"; do
+            if [[ ! -f "release-assets/${name}" ]]; then
+              echo "FAIL: missing expected release asset: release-assets/${name}" >&2
               exit 1
             fi
           done
-          (cd release-assets && sha256sum notchi-win-*.zip > SHA256SUMS.txt)
+          (cd release-assets && sha256sum "${EXPECTED[@]}" > SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
 
           cat > release-notes.md <<EOF
           Automated GitHub Actions release for **Notchi for Windows ${TAG}** (Antigravity + OpenCode + Synchronized YouTube Lyrics).
 
           ### Downloads
-          | File | Target | Notes |
+          | File | Target | Edition |
           |---|---|---|
-          | \`notchi-win-${TAG}-windows-x64.zip\` | \`x86_64-pc-windows-msvc\` | Native Windows x64 (**recommended**) |
-          | \`notchi-win-${TAG}-windows-arm64.zip\` | \`aarch64-pc-windows-msvc\` | Native Windows ARM64 |
-          | \`notchi-win-${TAG}-windows-x64-gnu.zip\` | \`x86_64-pc-windows-gnu\` | MinGW-w64 cross-compiled x64 |
-          | \`SHA256SUMS.txt\` | Checksums | SHA-256 hashes of all archives |
+          | \`notchi-win-${TAG}-windows-x64.zip\` | \`x86_64-pc-windows-msvc\` | Standard installer bundle (**recommended**) |
+          | \`notchi-win-${TAG}-windows-x64-portable.zip\` | \`x86_64-pc-windows-msvc\` | Portable folder (\`.\\data\\\`, zero \`%LOCALAPPDATA%\`) |
+          | \`notchi-win-${TAG}-windows-x64-portable.exe\` | \`x86_64-pc-windows-msvc\` | Single-file portable exe (embedded hook) |
+          | \`notchi-win-${TAG}-windows-arm64.zip\` | \`aarch64-pc-windows-msvc\` | Standard installer bundle (ARM64) |
+          | \`notchi-win-${TAG}-windows-arm64-portable.zip\` | \`aarch64-pc-windows-msvc\` | Portable folder (ARM64) |
+          | \`notchi-win-${TAG}-windows-arm64-portable.exe\` | \`aarch64-pc-windows-msvc\` | Single-file portable exe (ARM64) |
+          | \`notchi-win-${TAG}-windows-x64-gnu.zip\` | \`x86_64-pc-windows-gnu\` | Standard MinGW-w64 cross-compiled x64 |
+          | \`notchi-win-${TAG}-windows-x64-gnu-portable.zip\` | \`x86_64-pc-windows-gnu\` | Portable folder MinGW-w64 x64 |
+          | \`SHA256SUMS.txt\` | Checksums | SHA-256 hashes of all release files |
 
-          ### Quick Install (PowerShell)
-          1. Extract the \`.zip\` archive matching your Windows architecture.
-          2. Inside the extracted folder, run:
-             \`\`\`powershell
-             .\install-windows.ps1
-             \`\`\`
-          3. Run \`notchi-win.exe doctor\` to verify Antigravity & OpenCode hook integration health.
+          ### Quick Start
+          - **Standard install:** Extract \`notchi-win-${TAG}-windows-x64.zip\`, run \`.\install-windows.ps1\`.
+          - **Portable folder:** Extract \`notchi-win-${TAG}-windows-x64-portable.zip\` anywhere, launch \`notchi-win.exe\` (settings/cache/IPC stay in \`.\\data\\\`). Optionally run \`.\portable-hooks.ps1\` (or \`-Disable\`) to attach/detach Antigravity & OpenCode hooks directly to this folder.
+          - **Single-file portable:** Download \`notchi-win-${TAG}-windows-x64-portable.exe\` and run it directly — stores state in \`.\\notchi-win-data\\\` and extracts the embedded \`notchi-hook.exe\` on demand.
 
-          ### Archive SHA-256
+          ### SHA-256 Checksums
           \`\`\`text
           $(cat release-assets/SHA256SUMS.txt)
           \`\`\`
@@ -365,8 +436,13 @@ jobs:
           set -euo pipefail
           ASSETS=(
             "release-assets/notchi-win-${TAG}-windows-x64.zip"
+            "release-assets/notchi-win-${TAG}-windows-x64-portable.zip"
+            "release-assets/notchi-win-${TAG}-windows-x64-portable.exe"
             "release-assets/notchi-win-${TAG}-windows-arm64.zip"
+            "release-assets/notchi-win-${TAG}-windows-arm64-portable.zip"
+            "release-assets/notchi-win-${TAG}-windows-arm64-portable.exe"
             "release-assets/notchi-win-${TAG}-windows-x64-gnu.zip"
+            "release-assets/notchi-win-${TAG}-windows-x64-gnu-portable.zip"
             "release-assets/SHA256SUMS.txt"
           )
           if gh release view "$TAG" >/dev/null 2>&1; then
